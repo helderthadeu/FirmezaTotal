@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#090d12" />
+  <title>FirmezaTotal — Cockpit de Telemetria</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <div class="brand-mark" aria-hidden="true">FT</div>
+      <div class="brand-text">
+        <h1 class="brand-title">FirmezaTotal</h1>
+        <span class="brand-sub">Cockpit de Telemetria &amp; Controle ESP32</span>
+      </div>
+    </div>
+
+    <div class="topbar-telemetry">
+      <span id="conn-badge" class="badge badge-sim">SIMULADOR • ATIVO</span>
+      <div class="topbar-metric" title="Latência da conexão">
+        <span class="metric-label">Latência</span>
+        <span id="conn-latency" class="metric-value mono">-- ms</span>
+      </div>
+      <div class="topbar-metric" title="Taxa de quadros de telemetria">
+        <span class="metric-label">Taxa</span>
+        <span id="conn-fps" class="metric-value mono">-- Hz</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <button id="btn-toggle-sim" type="button" class="btn btn-secondary">
+        Simulador
+      </button>
+      <button id="btn-open-config" type="button" class="btn btn-secondary">
+        Configurações
+      </button>
+      <button id="btn-open-conn" type="button" class="btn btn-secondary">
+        Conexão
+      </button>
+      <button id="btn-estop-top" type="button" class="btn btn-estop">
+        PARADA DE EMERGÊNCIA
+      </button>
+    </div>
+  </header>
+
+  <section id="sim-drawer" class="sim-drawer hidden" aria-label="Configurações do Simulador">
+    <div class="sim-drawer-inner">
+      <div class="sim-field sim-field-scenario">
+        <label for="select-sim-scenario" class="field-label">Cenário do Simulador</label>
+        <select id="select-sim-scenario" class="control-select">
+          <option value="wave">Onda Automática (C0↔C3)</option>
+          <option value="manual">Obstáculo Manual (X/Y/Dist)</option>
+          <option value="noise">Ruído 1 Pixel (Filtro &lt;2 Zonas)</option>
+          <option value="clear">Caminho Livre (&gt;220 mm)</option>
+        </select>
+      </div>
+
+      <div class="sim-field">
+        <div class="field-head">
+          <label for="slider-sim-dist" class="field-label">Distância Simulada</label>
+          <span id="val-sim-dist" class="field-val mono">110 mm</span>
+        </div>
+        <input id="slider-sim-dist" type="range" min="0" max="400" value="110" class="range-input" />
+      </div>
+
+      <div class="sim-field sim-field-compact">
+        <div class="field-head">
+          <label for="slider-sim-col" class="field-label">Coluna (X)</label>
+          <span id="val-sim-col" class="field-val mono">C1</span>
+        </div>
+        <input id="slider-sim-col" type="range" min="0" max="3" value="1" class="range-input" />
+      </div>
+
+      <div class="sim-field sim-field-compact">
+        <div class="field-head">
+          <label for="slider-sim-row" class="field-label">Linha (Y)</label>
+          <span id="val-sim-row" class="field-val mono">L1</span>
+        </div>
+        <input id="slider-sim-row" type="range" min="0" max="3" value="1" class="range-input" />
+      </div>
+
+      <div class="sim-field sim-field-toggle">
+        <label class="switch-row" for="toggle-sim-encoder">
+          <input id="toggle-sim-encoder" type="checkbox" class="switch-input" />
+          <span class="switch-track" aria-hidden="true"></span>
+          <span class="switch-label">Simular Encoder (km/h)</span>
+        </label>
+      </div>
+    </div>
+  </section>
+
+  <main class="cockpit-grid">
+    <!-- Painel 1: Controle do Veículo -->
+    <section class="panel panel-drive" aria-labelledby="title-drive">
+      <header class="panel-header">
+        <div>
+          <h2 id="title-drive" class="panel-title">Controle do Veículo</h2>
+          <p class="panel-subtitle">Rodas: Tração A &amp; Direção B</p>
+        </div>
+        <span id="badge-routine-state" class="badge badge-neutral">MANUAL</span>
+      </header>
+
+      <div class="drive-controls-wrap">
+        <div class="joystick-col">
+          <div id="joystick-zone" class="joystick-zone" role="application" aria-label="Joystick 2D de tração e direção">
+            <div class="joystick-ring" aria-hidden="true"></div>
+            <div id="joystick-knob" class="joystick-knob"></div>
+          </div>
+          <span class="joystick-caption">Arraste para Tração / Direção</span>
+        </div>
+
+        <div class="dpad-col">
+          <div class="dpad-grid" role="group" aria-label="Controles direcionais WASD">
+            <span class="dpad-spacer" aria-hidden="true"></span>
+            <button id="btn-drive-w" type="button" class="dpad-btn" data-drive="forward" title="Frente (W / Seta Cima)">
+              <span class="dpad-arrow">▲</span>
+              <span class="dpad-key">W</span>
+            </button>
+            <span class="dpad-spacer" aria-hidden="true"></span>
+
+            <button id="btn-drive-a" type="button" class="dpad-btn" data-drive="left" title="Esquerda (A / Seta Esquerda)">
+              <span class="dpad-arrow">◀</span>
+              <span class="dpad-key">A</span>
+            </button>
+            <button id="btn-drive-c" type="button" class="dpad-btn dpad-btn-center" data-drive="center" title="Centralizar Direção (C)">
+              <span class="dpad-arrow">◎</span>
+              <span class="dpad-key">C</span>
+            </button>
+            <button id="btn-drive-d" type="button" class="dpad-btn" data-drive="right" title="Direita (D / Seta Direita)">
+              <span class="dpad-arrow">▶</span>
+              <span class="dpad-key">D</span>
+            </button>
+
+            <span class="dpad-spacer" aria-hidden="true"></span>
+            <button id="btn-drive-s" type="button" class="dpad-btn" data-drive="backward" title="Ré (S / Seta Baixo)">
+              <span class="dpad-arrow">▼</span>
+              <span class="dpad-key">S</span>
+            </button>
+            <span class="dpad-spacer" aria-hidden="true"></span>
+          </div>
+
+          <button id="btn-estop-main" type="button" class="btn btn-estop-inline" data-drive="stop">
+            PARAR MOTORES (X)
+          </button>
+        </div>
+      </div>
+
+      <div class="drive-settings-row">
+        <div class="speed-slider-wrap">
+          <div class="field-head">
+            <label for="slider-default-speed" class="field-label">Velocidade Padrão (PWM)</label>
+            <span id="val-default-speed" class="field-val mono">100</span>
+          </div>
+          <input id="slider-default-speed" type="range" min="0" max="255" value="100" class="range-input" />
+        </div>
+
+        <label class="switch-row" for="toggle-latch-mode">
+          <input id="toggle-latch-mode" type="checkbox" class="switch-input" />
+          <span class="switch-track" aria-hidden="true"></span>
+          <span class="switch-label">Travar comando (Cruise)</span>
+        </label>
+      </div>
+
+      <div class="telemetry-bars">
+        <div class="meter-block">
+          <div class="meter-head">
+            <span class="meter-name">Motor A — Tração</span>
+            <div class="meter-right">
+              <span id="badge-kick-a" class="badge badge-kick">KICK 180 / 80ms</span>
+              <span id="val-motor-a" class="meter-val mono">0 PWM</span>
+            </div>
+          </div>
+          <div class="bidir-track" aria-label="Medidor PWM Motor A">
+            <div class="bidir-center-line" aria-hidden="true"></div>
+            <div id="bar-motor-a" class="bidir-fill"></div>
+          </div>
+        </div>
+
+        <div class="meter-block">
+          <div class="meter-head">
+            <span class="meter-name">Motor B — Direção</span>
+            <span id="val-motor-b" class="meter-val mono">0 PWM</span>
+          </div>
+          <div class="bidir-track" aria-label="Medidor PWM Motor B">
+            <div class="bidir-center-line" aria-hidden="true"></div>
+            <div id="bar-motor-b" class="bidir-fill"></div>
+          </div>
+        </div>
+
+        <div class="meter-block">
+          <div class="meter-head">
+            <span class="meter-name">Proteção Térmica Direção (Hold)</span>
+            <span id="val-steer-hold" class="meter-val mono">0.0s / 3.0s</span>
+          </div>
+          <div class="linear-track" aria-label="Progresso de proteção térmica da direção">
+            <div id="bar-steer-hold" class="linear-fill linear-fill-steer"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="routines-row">
+        <button id="btn-routine-test" type="button" class="btn btn-secondary btn-sm">Rotina Completa (t)</button>
+        <button id="btn-routine-rodas" type="button" class="btn btn-secondary btn-sm">Teste Direção (tr)</button>
+        <button id="btn-routine-abort" type="button" class="btn btn-danger-outline btn-sm">Abortar</button>
+      </div>
+
+      <p class="kbd-legend">
+        Atalhos: <kbd>W</kbd>/<kbd>A</kbd>/<kbd>S</kbd>/<kbd>D</kbd> ou Setas • <kbd>C</kbd> Centralizar • <kbd>Espaço</kbd>/<kbd>X</kbd> Parar
+      </p>
+    </section>
+
+    <!-- Painel 2: Sensor ToF 4x4 -->
+    <section class="panel panel-tof" aria-labelledby="title-tof">
+      <header class="panel-header">
+        <div>
+          <h2 id="title-tof" class="panel-title">Sensor ToF 4x4</h2>
+          <p class="panel-subtitle mono">VL53L5CX @ 0x29</p>
+        </div>
+        <span id="badge-tof-status" class="badge badge-ok">ONLINE</span>
+      </header>
+
+      <div id="tof-grid" class="tof-grid" role="grid" aria-label="Matriz de distância 4x4 do sensor ToF"></div>
+
+      <div class="tof-metrics-row">
+        <div class="stat-tile">
+          <span class="stat-label">Distância Mínima</span>
+          <span id="val-tof-min-dist" class="stat-value mono">-- mm</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Zonas Válidas</span>
+          <span id="val-tof-valid-zones" class="stat-value mono">0 / 16</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Recuperações I2C</span>
+          <span id="val-tof-recoveries" class="stat-value mono">0</span>
+        </div>
+      </div>
+
+      <div class="meter-block">
+        <div class="meter-head">
+          <span class="meter-name">Proximidade na Faixa Ativa (0–220 mm)</span>
+          <span class="meter-sub mono">Limite: 220 mm</span>
+        </div>
+        <div class="linear-track">
+          <div id="bar-tof-proximity" class="linear-fill linear-fill-tof"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Painel 3: Ação dos Servos -->
+    <section class="panel panel-servo" aria-labelledby="title-servo">
+      <header class="panel-header">
+        <div>
+          <h2 id="title-servo" class="panel-title">Ação dos Servos</h2>
+          <p class="panel-subtitle mono">PCA9685 @ 0x40 • Canais 0 e 1</p>
+        </div>
+        <span id="badge-servo-status" class="badge badge-ok">ATIVO</span>
+      </header>
+
+      <div class="servo-gauge-wrap">
+        <canvas id="canvas-servo-gauge" class="servo-canvas" aria-label="Indicador angular dos servos de 0 a 180 graus"></canvas>
+      </div>
+
+      <div class="servo-stats-grid">
+        <div class="stat-tile">
+          <span class="stat-label"><span class="servo-dot servo-dot-s1" aria-hidden="true"></span>Servo 1 (CH0)</span>
+          <span id="val-servo-angle" class="stat-value mono">90.0°</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label"><span class="servo-dot servo-dot-s2" aria-hidden="true"></span>Servo 2 (CH1)</span>
+          <span id="val-servo2-angle" class="stat-value mono">90.0°</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">PWM S1 (CH0)</span>
+          <span class="stat-value mono"><span id="val-servo-pulse">1500 µs</span> <span class="stat-value-sub">• <span id="val-servo-ticks">307</span>t</span></span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">PWM S2 (CH1)</span>
+          <span class="stat-value mono"><span id="val-servo2-pulse">1500 µs</span> <span class="stat-value-sub">• <span id="val-servo2-ticks">307</span>t</span></span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Alvo Bruto (S1)</span>
+          <span id="val-servo-target" class="stat-value mono">90.0°</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Delay de Lockout</span>
+          <span id="val-servo-lockout" class="stat-value mono">20 ms</span>
+        </div>
+      </div>
+
+      <div class="servo-mode-switch" role="group" aria-label="Modo de operação dos servos">
+        <button id="btn-servo-auto" type="button" class="btn btn-mode is-active">Automático ToF</button>
+        <button id="btn-servo-manual" type="button" class="btn btn-mode">Manual</button>
+      </div>
+
+      <div class="servo-mirror-row">
+        <label class="switch-row" for="toggle-servo-mirror">
+          <input id="toggle-servo-mirror" type="checkbox" class="switch-input" checked />
+          <span class="switch-track" aria-hidden="true"></span>
+          <span class="switch-label">Espelhar Servo 2 (180° − ângulo)</span>
+        </label>
+      </div>
+
+      <div id="servo-manual-controls" class="servo-manual-controls">
+        <div class="field-head">
+          <label for="slider-servo-angle" class="field-label">Ângulo Manual</label>
+          <span id="val-servo-manual-input" class="field-val mono">90°</span>
+        </div>
+        <input id="slider-servo-angle" type="range" min="0" max="180" value="90" class="range-input" />
+        <div class="servo-presets" role="group" aria-label="Predefinições de ângulo">
+          <button type="button" class="btn btn-preset" data-servo-preset="45">45°</button>
+          <button type="button" class="btn btn-preset" data-servo-preset="75">75°</button>
+          <button type="button" class="btn btn-preset" data-servo-preset="90">90°</button>
+          <button type="button" class="btn btn-preset" data-servo-preset="105">105°</button>
+          <button type="button" class="btn btn-preset" data-servo-preset="135">135°</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Painel 4: Telemetria Temporal, Velocidade & Sistema -->
+    <section class="panel panel-telemetry" aria-labelledby="title-telemetry">
+      <header class="panel-header">
+        <div>
+          <h2 id="title-telemetry" class="panel-title">Telemetria Temporal &amp; Sistema</h2>
+          <p class="panel-subtitle">Histórico (últimos 120 pontos), Encoder e Diagnóstico ESP32</p>
+        </div>
+        <div class="speed-pill">
+          <span class="speed-pill-label">Velocidade</span>
+          <span id="val-vehicle-speed" class="speed-pill-val mono">0.0 km/h</span>
+          <span id="badge-encoder-state" class="badge badge-neutral">OFF</span>
+        </div>
+      </header>
+
+      <div class="telemetry-chart-wrap">
+        <canvas id="canvas-telemetry-chart" class="telemetry-canvas" aria-label="Gráfico temporal de distância ToF e ângulo do servo"></canvas>
+      </div>
+
+      <div class="sys-stats-grid">
+        <div class="stat-tile">
+          <span class="stat-label">Uptime</span>
+          <span id="val-sys-uptime" class="stat-value mono">00:00:00</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Heap Livre</span>
+          <span id="val-sys-heap" class="stat-value mono">-- KB</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Motivo do Reset</span>
+          <span id="val-sys-reset" class="stat-value mono">--</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Barramento I2C</span>
+          <span id="val-sys-i2c" class="stat-value mono">100 kHz</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Painel 5: Console de Eventos e Comandos -->
+    <section class="panel panel-logs" aria-labelledby="title-logs">
+      <header class="panel-header">
+        <div>
+          <h2 id="title-logs" class="panel-title">Console de Eventos e Comandos</h2>
+          <p class="panel-subtitle">Registro em tempo real do barramento e acionamentos</p>
+        </div>
+        <div class="log-toolbar">
+          <select id="select-log-filter" class="control-select control-select-sm" aria-label="Filtrar eventos">
+            <option value="all">Todos</option>
+            <option value="cmd">Comandos</option>
+            <option value="warn">Alertas / Erros</option>
+            <option value="info">Informativos</option>
+          </select>
+          <button id="btn-clear-logs" type="button" class="btn btn-secondary btn-sm">Limpar</button>
+        </div>
+      </header>
+
+      <div id="log-list" class="log-list" role="log" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <!-- Modal de Conexão -->
+  <div id="conn-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="conn-modal-title">
+    <div class="modal-card">
+      <header class="modal-header">
+        <h2 id="conn-modal-title" class="panel-title">Configurar Conexão</h2>
+        <p class="panel-subtitle">Selecione a fonte de telemetria e comandos</p>
+      </header>
+
+      <div class="modal-body">
+        <div class="conn-options" role="radiogroup" aria-label="Modo de conexão">
+          <label class="conn-option" for="radio-mode-sim">
+            <input id="radio-mode-sim" type="radio" name="conn-mode" value="simulator" checked />
+            <div class="conn-option-text">
+              <span class="conn-option-title">Simulador Local (Offline)</span>
+              <span class="conn-option-desc">Emula VL53L5CX, PCA9685, L293D e encoder sem hardware.</span>
+            </div>
+          </label>
+
+          <label class="conn-option" for="radio-mode-ws">
+            <input id="radio-mode-ws" type="radio" name="conn-mode" value="websocket" />
+            <div class="conn-option-text">
+              <span class="conn-option-title">WebSocket (ESP32 SoftAP / LAN)</span>
+              <span class="conn-option-desc">Conexão sem fio em tempo real com o servidor embarcado no ESP32.</span>
+            </div>
+          </label>
+
+          <label class="conn-option" for="radio-mode-serial">
+            <input id="radio-mode-serial" type="radio" name="conn-mode" value="webserial" />
+            <div class="conn-option-text">
+              <span class="conn-option-title">WebSerial (USB 115200 baud)</span>
+              <span class="conn-option-desc">Comunicação direta via cabo USB usando a Web Serial API.</span>
+            </div>
+          </label>
+        </div>
+
+        <div class="ws-url-group">
+          <label for="input-ws-url" class="field-label">Endereço WebSocket</label>
+          <input id="input-ws-url" type="text" class="text-input mono" value="ws://192.168.4.1/ws" placeholder="ws://192.168.4.1/ws" />
+        </div>
+
+        <p id="conn-modal-hint" class="modal-hint">
+          Modo WebSocket conecta ao ESP32 em SoftAP (padrão ws://192.168.4.1/ws). WebSerial requer navegador Chromium em localhost ou HTTPS.
+        </p>
+      </div>
+
+      <footer class="modal-footer">
+        <button id="btn-conn-close" type="button" class="btn btn-secondary">Fechar</button>
+        <button id="btn-conn-apply" type="button" class="btn btn-primary">Aplicar Conexão</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Modal de Configurações do Sistema -->
+  <div id="config-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="config-modal-title">
+    <div class="modal-card modal-card-wide">
+      <header class="modal-header">
+        <h2 id="config-modal-title" class="panel-title">Configurações do Sistema</h2>
+        <p class="panel-subtitle">Persistência em NVS no ESP32 ou armazenamento local no Simulador</p>
+      </header>
+
+      <div class="modal-body">
+        <div id="cfg-net-summary" class="cfg-net-banner mono">
+          <span>AP IP: <strong>--</strong></span>
+          <span>STA: <strong>--</strong></span>
+          <span>mDNS: <strong>firmeza.local</strong></span>
+        </div>
+
+        <div class="cfg-grid">
+          <section class="cfg-section" aria-labelledby="cfg-title-softap">
+            <h3 id="cfg-title-softap" class="cfg-section-title">Wi-Fi SoftAP (Ponto de Acesso)</h3>
+            <div class="cfg-field">
+              <label for="cfg-ap-ssid" class="field-label">Nome da rede (SSID)</label>
+              <input id="cfg-ap-ssid" type="text" maxlength="32" class="text-input mono" value="FirmezaTotal-AP" placeholder="FirmezaTotal-AP" />
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-ap-pass" class="field-label">Senha do SoftAP</label>
+              <input id="cfg-ap-pass" type="password" maxlength="63" class="text-input mono" autocomplete="new-password" placeholder="Mín. 8 chars (vazio mantém/aberto)" />
+            </div>
+            <label class="cfg-check-row" for="cfg-ap-clear-pass">
+              <input id="cfg-ap-clear-pass" type="checkbox" />
+              <span>Remover senha do SoftAP (rede aberta)</span>
+            </label>
+          </section>
+
+          <section class="cfg-section" aria-labelledby="cfg-title-sta">
+            <h3 id="cfg-title-sta" class="cfg-section-title">Wi-Fi STA (Roteador Externo)</h3>
+            <label class="switch-row" for="cfg-sta-enabled">
+              <input id="cfg-sta-enabled" type="checkbox" class="switch-input" />
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-label">Conectar também a uma rede Wi-Fi (STA)</span>
+            </label>
+            <div class="cfg-field">
+              <label for="cfg-sta-ssid" class="field-label">SSID do roteador</label>
+              <input id="cfg-sta-ssid" type="text" maxlength="32" class="text-input mono" placeholder="MinhaRedeWiFi" />
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-sta-pass" class="field-label">Senha da rede (STA)</label>
+              <input id="cfg-sta-pass" type="password" maxlength="63" class="text-input mono" autocomplete="new-password" placeholder="Mín. 8 chars (vazio mantém atual)" />
+            </div>
+          </section>
+
+          <section class="cfg-section cfg-section-full" aria-labelledby="cfg-title-vehicle">
+            <h3 id="cfg-title-vehicle" class="cfg-section-title">Parâmetros do Veículo</h3>
+            <div class="cfg-vehicle-row">
+              <div class="cfg-field">
+                <label for="cfg-default-speed" class="field-label">Velocidade padrão (0–255 PWM)</label>
+                <input id="cfg-default-speed" type="number" min="0" max="255" step="1" class="text-input mono" value="100" />
+              </div>
+              <div class="cfg-field">
+                <label for="cfg-servo-mode" class="field-label">Modo inicial do servo</label>
+                <select id="cfg-servo-mode" class="control-select">
+                  <option value="auto">Automático (ToF)</option>
+                  <option value="manual">Manual</option>
+                </select>
+              </div>
+            </div>
+            <label class="switch-row" for="cfg-servo-invert">
+              <input id="cfg-servo-invert" type="checkbox" class="switch-input" checked />
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-label">Inverter sentido do servo (ToF -&gt; Ângulo)</span>
+            </label>
+            <label class="switch-row" for="cfg-servo-mirror">
+              <input id="cfg-servo-mirror" type="checkbox" class="switch-input" checked />
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-label">Espelhar Servo 2 (Canal 1 = 180° − Canal 0)</span>
+            </label>
+          </section>
+        </div>
+
+        <p id="cfg-feedback" class="modal-hint">
+          Ajuste as configurações acima e clique em Salvar Configurações.
+        </p>
+      </div>
+
+      <footer class="modal-footer">
+        <button id="btn-cfg-reload" type="button" class="btn btn-secondary">Recarregar</button>
+        <div class="modal-footer-spacer"></div>
+        <button id="btn-cfg-close" type="button" class="btn btn-secondary">Fechar</button>
+        <button id="btn-cfg-save" type="button" class="btn btn-primary">Salvar Configurações</button>
+      </footer>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

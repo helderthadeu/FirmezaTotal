@@ -3,58 +3,90 @@
 #include <SparkFun_VL53L5CX_Library.h>
 #include <Adafruit_PWMServoDriver.h>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <esp_timer.h>
 #include <esp_task_wdt.h>
+#include <esp_system.h>
+#include "app_bridge.h"
+#include "web_server.h"
 
 // ------------------------------------------------------------------
 // Configuração do sistema
 // ------------------------------------------------------------------
 #define I2C_SDA_PIN 21
 #define I2C_SCL_PIN 22
-#define I2C_CLOCK_SPEED 400000UL
+#define I2C_CLOCK_SPEED 100000UL
 
 #define PCA9685_ADDR  0x40
 #define VL53L5CX_ADDR 0x29
 
 // Recuperação e boot
 #define TOF_MAX_ERRORS      5     // leituras com erro consecutivas antes de reiniciar
-#define TOF_STALE_MS        500   // sem nenhum frame válido por este tempo -> reiniciar
+#define TOF_STALE_MS        1500  // sem nenhum frame válido por este tempo -> reiniciar
 #define TOF_LPN_PIN         -1    // opcional: GPIO ligado ao LPn para reset por hardware (-1 = não usado)
 #define BOOT_INIT_RETRIES   3     // tentativas iniciais no setup() antes de delegar às tasks
 #define WDT_TIMEOUT_SECONDS 10    // timeout do Task Watchdog Timer (acima do upload de firmware do ToF)
 
 // Flags de recursos / logs
-#define ENABLE_SERVO             1   // 0 = desativa PCA9685/servo; 1 = ativa
+#define ENABLE_SERVO             1   // 0 = desativa PCA9685/servos; 1 = ativa
+#define ENABLE_MOTORS            1   // 0 = desativa Motor Shield (L293D); 1 = ativa
 #define ENABLE_SPEED_CALC        0   // 1 = usa velocidade do encoder no lockout; 0 = ignora velocidade
-#define ENABLE_RESULTS_PRINT     1   // 0 = desativa prints periódicos de resultados; 1 = ativa
+#define ENABLE_RESULTS_PRINT     0   // 0 = desativa prints periódicos de resultados; 1 = ativa
 #define SENSOR_PRINT_INTERVAL_MS 300 // intervalo entre prints da matriz ToF no Serial
+
+// Motor Shield (ESP8266 L293D/L293DD via jumpers)
+// Mapeamento validado na bancada (CA/CB cruzados em relação a PWMA/PWMB neste shield):
+// Motor A (Tração traseira):   PWM = GPIO 27 (PWMB), DIR = GPIO 26 (CA: HIGH=frente, LOW=ré)
+// Motor B (Direção dianteira): PWM = GPIO 25 (PWMA), DIR = GPIO 33 (CB: LOW=esquerda, HIGH=direita)
+#define MOTOR_A_PWM_PIN        27    // D2 (PWMB) -> Tração traseira
+#define MOTOR_A_DIR_PIN        26    // D3 (CA)   -> Sentido da tração
+#define MOTOR_B_PWM_PIN        25    // D1 (PWMA) -> Direção dianteira
+#define MOTOR_B_DIR_PIN        33    // D4 (CB)   -> Lado da direção
+
+#define MOTOR_PWM_FREQ_HZ      400   // 400 Hz (melhor torque de partida em baixo PWM no L293D)
+#define MOTOR_PWM_RES_BITS     8     // resolução 0..255
+#define MOTOR_A_LEDC_CHANNEL   0
+#define MOTOR_B_LEDC_CHANNEL   1
+
+#define MOTOR_A_INVERT_DIR     0     // mude para 1 se Motor A girar invertido
+#define MOTOR_B_INVERT_DIR     0     // mude para 1 se Motor B girar invertido
+#define MOTOR_DEFAULT_SPEED    100   // velocidade padrão (0..255) para tração (w/s/t)
+#define MOTOR_A_KICK_SPEED     180   // PWM breve de partida para vencer atrito estático no chão
+#define MOTOR_A_KICK_MS        80    // duração (ms) do pulso de partida (0 = desativa)
+#define MOTOR_STEERING_SPEED   255   // torque máximo no Canal B para vencer a mola da direção
+#define MOTOR_STEER_MAX_HOLD_MS 3000 // desenergiza Motor B após 3 s contínuos em modo manual (0 = desativa)
+#define MOTOR_TASK_STACK_BYTES 4096
 
 // Servo
 #define SERVO_FREQ 50
-#define SERVO_MIN_US 1000   // Se o servo não percorrer os 180°, teste 500~2500
-#define SERVO_MAX_US 2000
-#define SERVO_FIXED_DELAY_MS 20 // delay fixo (ms) quando ENABLE_SPEED_CALC == 0
-#define TARGET_SERVO_CHANNEL 0
+#define SERVO_MIN_US 600    // Faixa ampliada (600~2400 us) sem forçar batentes
+#define SERVO_MAX_US 2400
+#define SERVO_FIXED_DELAY_MS  20  // delay fixo (ms) quando ENABLE_SPEED_CALC == 0
+#define TARGET_SERVO_CHANNEL    0
+#define TARGET_SERVO_CHANNEL_2  1
+#define SERVO_2_MIRROR_DEFAULT  true
 
-// Suspensão inteligente / Mapeamento do solo (4x4 ToF)
-#define TOF_MIN_VALID_MM        50      // ignora reflexos < 5 cm (película/chassi)
-#define TOF_MAX_VALID_MM        1000    // alcance útil máximo: 100 cm
-#define TOF_DEFAULT_BASELINE_MM 500.0f  // referência (50 cm) para zonas sem solo no boot (ex.: apontado p/ cima)
-#define TOF_CALIBRATION_FRAMES  12      // ~0.8 s a 15 Hz para calibrar o piso plano ao ligar
-#define TOF_MIN_ACTIVE_ZONES    2       // mínimo de zonas válidas para acionar (ignora ruído de 1 pixel)
-#define TOF_DEADZONE_MM         15.0f   // zona morta (±1.5 cm) ao redor do plano para manter 90° firme
-#define TOF_FULL_SCALE_DELTA_MM 200.0f  // desvio (±20 cm) que leva ao curso total (45° ou 135°)
-#define NO_TARGET_CENTER_MS     500     // tempo sem alvo válido antes de retornar ao centro (90°)
+static float computeServo2Angle(float angle1Deg, bool mirror) {
+    if (angle1Deg < 0.0f) angle1Deg = 0.0f;
+    if (angle1Deg > 180.0f) angle1Deg = 180.0f;
+    return mirror ? (180.0f - angle1Deg) : angle1Deg;
+}
 
-#define SERVO_CENTER_DEG        90.0f
-#define SERVO_MIN_ANGLE_DEG     45.0f
-#define SERVO_MAX_ANGLE_DEG     135.0f
-#define SERVO_ANGLE_ALPHA       0.35f   // filtro exponencial (EMA): menor = mais suave, maior = mais rápido
-#define SERVO_MIN_DELTA_DEG     2.0f    // histerese mínima (°) para enviar novo comando ao servo
-#define INVERT_SERVO_DIRECTION  0       // 0 = obstáculo/elevação -> 135° e buraco -> 45°; 1 = inverte sentido
+
+// Mapeamento em tempo real: distância (mm) -> ângulo do servo (~8°/cm)
+#define TOF_MIN_DIST_MM         0.0f   // <= 2 cm -> curso máximo (170° ou 10° se invertido)
+#define TOF_MAX_DIST_MM         220.0f  // >= 22 cm (ou sem alvo) -> curso mínimo (faixa ativa de 20 cm)
+#define TOF_MIN_ACTIVE_ZONES    2       // mínimo de zonas válidas para aceitar medição (ignora 1 pixel ruidoso)
+
+#define SERVO_MIN_ANGLE_DEG     10.0f   // longe / sem obstáculo (160° úteis => 8°/cm)
+#define SERVO_MAX_ANGLE_DEG     170.0f  // obstáculo muito próximo
+#define SERVO_SMOOTH_ALPHA      0.85f   // resposta rápida em tempo real (1.0 = instantâneo sem filtro)
+#define INVERT_SERVO_DIRECTION  1       // referência padrão: 0 = mais perto -> 170°; 1 = inverte sentido (controlado em runtime via bridgeIsServoInverted())
 
 // Tasks
 #define SPEED_TASK_STACK_BYTES 4096
@@ -63,6 +95,7 @@
 SemaphoreHandle_t i2cMutex = NULL;
 SemaphoreHandle_t serialMutex = NULL;
 QueueHandle_t angleQueue = NULL;
+std::atomic<float> g_lastTofRawAngle{SERVO_MAX_ANGLE_DEG};
 
 // ------------------------------------------------------------------
 // Logs seriais thread-safe
@@ -133,6 +166,7 @@ void vSpeedCalculationTask(void *pvParameters) {
 
     TickType_t lastWake = xTaskGetTickCount();
     uint32_t lastMs = millis();
+    uint32_t totalPulses = 0;
 
     for (;;) {
         vTaskDelayUntil(&lastWake, samplingTicks);
@@ -147,11 +181,13 @@ void vSpeedCalculationTask(void *pvParameters) {
         encoderPulseCount = 0;
         portEXIT_CRITICAL(&timerMux);
 
+        totalPulses += pulses;
         if (dt <= 0.0f) continue;
 
         float revPerSec = (pulses / PULSES_PER_REV) / dt;
         float speedKmh = revPerSec * wheelCircumference * 3.6f;
         currentVehicleSpeedKmH.store(speedKmh);
+        bridgeUpdateVehicleTelemetry(true, speedKmh, totalPulses);
     }
 }
 #endif
@@ -217,9 +253,14 @@ private:
     Adafruit_PWMServoDriver pwm;
     std::atomic<bool> initialized{false};
     uint32_t lastInitAttemptMs = 0;
+    uint8_t expectedPrescale = 0;
 
-    uint16_t usToTicks(uint16_t us) {
-        return (uint16_t)((us * 4096UL) / (1000000UL / SERVO_FREQ));
+    uint16_t usToTicks(uint16_t us) const {
+        return usToTicksPublic(us);
+    }
+
+    uint16_t angleToTicks(float angle) const {
+        return usToTicksPublic(angleToPulseUsPublic(angle));
     }
 
     // Deve ser chamado com i2cMutex em posse ou antes de criar as tasks
@@ -238,6 +279,7 @@ private:
         pwm.setOscillatorFrequency(27000000);
         pwm.setPWMFreq(SERVO_FREQ);
         delay(10);
+        expectedPrescale = pwm.readPrescale();
 
         Wire.setClock(I2C_CLOCK_SPEED);
         initialized.store(true);
@@ -246,6 +288,17 @@ private:
 
 public:
     ServoController() : pwm(PCA9685_ADDR, Wire) {}
+
+    uint16_t angleToPulseUsPublic(float angle) const {
+        if (angle < 0.0f) angle = 0.0f;
+        if (angle > 180.0f) angle = 180.0f;
+        return (uint16_t)(SERVO_MIN_US +
+            (uint16_t)((angle / 180.0f) * (SERVO_MAX_US - SERVO_MIN_US)));
+    }
+
+    uint16_t usToTicksPublic(uint16_t us) const {
+        return (uint16_t)((us * 4096UL) / (1000000UL / SERVO_FREQ));
+    }
 
     // Chamar ANTES de criar as tasks (sem concorrência, não precisa de mutex)
     bool begin() {
@@ -270,24 +323,15 @@ public:
         }
         if (ok) {
             serialPrintln("PCA9685 reconectado.");
+            bridgeEmitEvent("info", "servo", "PCA9685 reconectado.");
         }
         return ok;
     }
 
-    // Chamar dentro das tasks (usa mutex). Retorna true apenas se o comando I2C foi enviado.
-    bool setAngle(uint8_t channel, float angle, bool &outMutexTimeout) {
-        if (angle < 0.0f) angle = 0.0f;
-        if (angle > 180.0f) angle = 180.0f;
-
-        uint16_t pulseUs = SERVO_MIN_US +
-            (uint16_t)((angle / 180.0f) * (SERVO_MAX_US - SERVO_MIN_US));
-        uint16_t ticks = usToTicks(pulseUs);
-
-        outMutexTimeout = false;
-        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(250)) != pdTRUE) {
-            outMutexTimeout = true;
-            return false;
-        }
+    // Deve ser chamado com i2cMutex em posse
+    bool prepareWriteLocked(bool &outPrescaleReset, bool &outResetReinitFailed) {
+        outPrescaleReset = false;
+        outResetReinitFailed = false;
 
         if (!initialized.load()) {
             uint32_t nowMs = millis();
@@ -296,15 +340,86 @@ public:
                 initLocked();
             }
             if (!initialized.load()) {
-                xSemaphoreGive(i2cMutex);
                 return false;
             }
+        }
+
+        uint8_t currentPrescale = pwm.readPrescale();
+        if (expectedPrescale != 0 && currentPrescale != expectedPrescale) {
+            outPrescaleReset = true;
+            serialPrintln("PCA9685 reset detectado (queda de tensao); reinicializando.");
+            if (!initLocked()) {
+                outResetReinitFailed = true;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Chamar dentro das tasks (usa mutex). Retorna true apenas se o comando I2C foi enviado.
+    bool setAngle(uint8_t channel, float angle, bool &outMutexTimeout) {
+        uint16_t ticks = angleToTicks(angle);
+
+        outMutexTimeout = false;
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(250)) != pdTRUE) {
+            outMutexTimeout = true;
+            return false;
+        }
+
+        bool prescaleReset = false;
+        bool resetReinitFailed = false;
+        if (!prepareWriteLocked(prescaleReset, resetReinitFailed)) {
+            xSemaphoreGive(i2cMutex);
+            if (resetReinitFailed) {
+                bridgeEmitEvent("warn", "servo", "PCA9685 reset detectado (queda de tensao); reinicializando.");
+            }
+            return false;
         }
 
         uint8_t err = pwm.setPWM(channel, 0, ticks);
         xSemaphoreGive(i2cMutex);
 
+        if (prescaleReset) {
+            bridgeEmitEvent("warn", "servo", "PCA9685 reset detectado (queda de tensao); reinicializando.");
+        }
+
         if (err != 0) {
+            initialized.store(false);
+            return false;
+        }
+        return true;
+    }
+
+    // Atualiza dois canais atomicamente sob um único lock do barramento I2C.
+    bool setAngles(uint8_t ch1, float angle1, uint8_t ch2, float angle2, bool &outMutexTimeout) {
+        uint16_t ticks1 = angleToTicks(angle1);
+        uint16_t ticks2 = angleToTicks(angle2);
+
+        outMutexTimeout = false;
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(250)) != pdTRUE) {
+            outMutexTimeout = true;
+            return false;
+        }
+
+        bool prescaleReset = false;
+        bool resetReinitFailed = false;
+        if (!prepareWriteLocked(prescaleReset, resetReinitFailed)) {
+            xSemaphoreGive(i2cMutex);
+            if (resetReinitFailed) {
+                bridgeEmitEvent("warn", "servo", "PCA9685 reset detectado (queda de tensao); reinicializando.");
+            }
+            return false;
+        }
+
+        uint8_t err1 = pwm.setPWM(ch1, 0, ticks1);
+        uint8_t err2 = (err1 == 0) ? pwm.setPWM(ch2, 0, ticks2) : err1;
+        xSemaphoreGive(i2cMutex);
+
+        if (prescaleReset) {
+            bridgeEmitEvent("warn", "servo", "PCA9685 reset detectado (queda de tensao); reinicializando.");
+        }
+
+        if (err1 != 0 || err2 != 0) {
             initialized.store(false);
             return false;
         }
@@ -325,29 +440,28 @@ private:
     uint32_t lastFrameMs = 0;
     uint32_t recoveryCount = 0;
 
-    bool     baselineCalibrated = false;
-    uint8_t  calibFramesDone = 0;
-    float    calibSumMm[16] = {0};
-    uint8_t  calibCount[16] = {0};
-    float    baselineMm[16] = {0};
-    bool     hasZoneBaseline[16] = {false};
+    float    filteredAngle = SERVO_MIN_ANGLE_DEG;
+    float    lastRawAngle = SERVO_MIN_ANGLE_DEG;
+    bool     hasFirstReading = false;
 
-    float    filteredAngle = SERVO_CENTER_DEG;
-    float    lastSentAngle = SERVO_CENTER_DEG;
-    uint32_t lastValidTargetMs = 0;
+    static bool isValidToFStatus(uint8_t status) {
+        return status == 5 || status == 6 || status == 9 || status == 10;
+    }
 
-    static float robustPeak(float *vals, int count) {
-        if (count < 2) return 0.0f;
+    static float robustMinDistance(float *vals, int count) {
+        if (count < TOF_MIN_ACTIVE_ZONES) return TOF_MAX_DIST_MM;
 
         for (int i = 1; i < count; i++) {
             float key = vals[i];
             int j = i - 1;
-            while (j >= 0 && vals[j] < key) {
+            while (j >= 0 && vals[j] > key) {
                 vals[j + 1] = vals[j];
                 j--;
             }
             vals[j + 1] = key;
         }
+
+        if (count == 1) return vals[0];
 
         int end = (count < 4) ? count : 4;
         float sum = 0.0f;
@@ -372,7 +486,7 @@ private:
         }
     }
 
-    void printMatrixDebug(bool calibrating, float rawDeltaMm, int activeZones, float desiredAngle, float servoAngle) {
+    void printMatrixDebug(float measuredDistMm, int validZones, float angle) {
         char buf[512];
         size_t pos = 0;
 
@@ -383,8 +497,9 @@ private:
                 int index = y * 4 + x;
                 uint8_t status = measurementData.target_status[index];
                 int distance = measurementData.distance_mm[index];
-                if ((status == 5 || status == 9) && distance > 0) {
-                    appendFmt(buf, sizeof(buf), pos, " %5d", distance);
+                if (isValidToFStatus(status) && measurementData.nb_target_detected[index] > 0) {
+                    int displayDist = (distance < 0) ? 0 : distance;
+                    appendFmt(buf, sizeof(buf), pos, " %5d", displayDist);
                 } else {
                     appendFmt(buf, sizeof(buf), pos, "   ---");
                 }
@@ -399,16 +514,10 @@ private:
         snprintf(speedStr, sizeof(speedStr), "OFF");
 #endif
 
-        if (calibrating) {
-            appendFmt(buf, sizeof(buf), pos,
-                      "Calibrando solo (%d/%d)... | Vel: %s\n\n",
-                      calibFramesDone, TOF_CALIBRATION_FRAMES, speedStr);
-        } else {
-            appendFmt(buf, sizeof(buf), pos,
-                      "Delta: %+.0f mm (zonas: %d/16) | Alvo: %.1f deg | Servo: %.1f deg%s | Vel: %s\n\n",
-                      rawDeltaMm, activeZones, desiredAngle, servoAngle,
-                      ENABLE_SERVO ? "" : " [SERVO OFF]", speedStr);
-        }
+        appendFmt(buf, sizeof(buf), pos,
+                  "Dist: %.0f mm (zonas: %d/16) | Angulo: %.1f deg%s | Vel: %s\n\n",
+                  measuredDistMm, validZones, angle,
+                  ENABLE_SERVO ? "" : " [SERVO OFF]", speedStr);
 
         serialPrintRaw(buf);
     }
@@ -465,13 +574,38 @@ public:
                (millis() - lastFrameMs) > TOF_STALE_MS;
     }
 
+    float getLastRawAngle() const { return lastRawAngle; }
+    float getFilteredAngle() const { return filteredAngle; }
+
+    void reportOfflineTelemetry() const {
+        int16_t emptyZones[16];
+        uint8_t emptyStatus[16];
+        for (int i = 0; i < 16; i++) {
+            emptyZones[i] = -1;
+            emptyStatus[i] = 255;
+        }
+        bridgeUpdateTofTelemetry(false, emptyZones, emptyStatus, 0,
+                                 TOF_MAX_DIST_MM, consecutiveErrors, recoveryCount, lastFrameMs);
+    }
+
     // Reinicia o módulo: libera o barramento, (opcional) reset por LPn e recarrega o firmware.
     bool recover() {
         recoveryCount++;
-        serialPrintf("ToF: recuperando modulo (#%lu)...\n", (unsigned long)recoveryCount);
+        uint32_t staleMs = millis() - lastFrameMs;
+        const char *reason = !initialized ? "nao inicializado"
+            : (consecutiveErrors >= TOF_MAX_ERRORS ? "erros consecutivos I2C"
+                                                   : "sem novos frames (stale)");
+
+        bridgeEmitEvent("warn", "tof", "ToF: recuperando modulo (#%lu) | motivo: %s",
+                        (unsigned long)recoveryCount, reason);
 
         bool ok = false;
         if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
+            bool ackBefore = i2cPresent(VL53L5CX_ADDR);
+            serialPrintf("ToF: recuperando modulo (#%lu) | motivo: %s (erros=%u, stale=%lu ms, ACK 0x29=%s)\n",
+                         (unsigned long)recoveryCount, reason, consecutiveErrors,
+                         (unsigned long)staleMs, ackBefore ? "OK" : "FALHOU");
+
             i2cBusRecover(100000UL);
 
             if (TOF_LPN_PIN >= 0) {
@@ -486,16 +620,25 @@ public:
                 Wire.setClock(I2C_CLOCK_SPEED);
             }
             xSemaphoreGive(i2cMutex);
+        } else {
+            serialPrintf("ToF: recuperando modulo (#%lu) | motivo: %s (erros=%u, stale=%lu ms) - timeout i2cMutex\n",
+                         (unsigned long)recoveryCount, reason, consecutiveErrors,
+                         (unsigned long)staleMs);
         }
 
         consecutiveErrors = 0;
         lastFrameMs = millis();  // dá tempo ao sensor antes de reavaliar
 
         serialPrintln(ok ? "ToF: reiniciado com sucesso." : "ToF: falha ao reiniciar, vai tentar de novo.");
+        bridgeEmitEvent(ok ? "info" : "error", "tof",
+                        ok ? "ToF: reiniciado com sucesso." : "ToF: falha ao reiniciar, vai tentar de novo.");
+        if (!ok) {
+            reportOfflineTelemetry();
+        }
         return ok;
     }
 
-    bool readAndCalculateAngle(float &outAngle) {
+    bool readAndCalculateAngle(float &outFilteredAngle, float &outRawAngle) {
         bool gotMutex = false;
         bool dataReady = false;
         bool readSuccess = false;
@@ -519,128 +662,235 @@ public:
         consecutiveErrors = 0;
         lastFrameMs = millis();
 
-        if (!baselineCalibrated) {
-            for (int i = 0; i < 16; i++) {
-                uint8_t status = measurementData.target_status[i];
-                int distance = measurementData.distance_mm[i];
-                if ((status == 5 || status == 9) &&
-                    distance >= TOF_MIN_VALID_MM && distance <= TOF_MAX_VALID_MM) {
-                    calibSumMm[i] += (float)distance;
-                    calibCount[i]++;
-                }
-            }
-
-            calibFramesDone++;
-            if (calibFramesDone >= TOF_CALIBRATION_FRAMES) {
-                int calibratedZones = 0;
-                for (int i = 0; i < 16; i++) {
-                    if (calibCount[i] > 0) {
-                        baselineMm[i] = calibSumMm[i] / (float)calibCount[i];
-                        hasZoneBaseline[i] = true;
-                        calibratedZones++;
-                    } else {
-                        baselineMm[i] = TOF_DEFAULT_BASELINE_MM;
-                        hasZoneBaseline[i] = false;
-                    }
-                }
-                baselineCalibrated = true;
-                lastValidTargetMs = millis();
-                serialPrintf("ToF: solo calibrado (%d/16 zonas medidas; padrao=%.0f mm).\n",
-                             calibratedZones, TOF_DEFAULT_BASELINE_MM);
-            }
-
-#if ENABLE_RESULTS_PRINT
-            uint32_t nowMs = millis();
-            if (nowMs - lastPrintMs >= SENSOR_PRINT_INTERVAL_MS) {
-                lastPrintMs = nowMs;
-                printMatrixDebug(true, 0.0f, 0, SERVO_CENTER_DEG, filteredAngle);
-            }
-#endif
-            return false;
-        }
-
-        float posDeltas[16];
-        float negDeltas[16];
-        int posCount = 0;
-        int negCount = 0;
-        int activeZones = 0;
+        int16_t zonesMm[16];
+        uint8_t zonesStatus[16];
+        float validDists[16];
+        int validCount = 0;
 
         for (int i = 0; i < 16; i++) {
             uint8_t status = measurementData.target_status[i];
             int distance = measurementData.distance_mm[i];
+            zonesStatus[i] = status;
 
-            if ((status != 5 && status != 9) || distance < TOF_MIN_VALID_MM) {
+            if (!isValidToFStatus(status) || measurementData.nb_target_detected[i] == 0) {
+                zonesMm[i] = -1;
                 continue;
             }
 
-            float delta = 0.0f;
-            if (distance <= TOF_MAX_VALID_MM) {
-                activeZones++;
-                delta = baselineMm[i] - (float)distance;
-            } else if (hasZoneBaseline[i]) {
-                activeZones++;
-                delta = baselineMm[i] - (float)TOF_MAX_VALID_MM;
-            } else {
-                continue;
-            }
+            zonesMm[i] = (distance < 0) ? 0 : (int16_t)distance;
 
-            if (delta > 0.0f) {
-                posDeltas[posCount++] = delta;
-            } else if (delta < 0.0f) {
-                negDeltas[negCount++] = -delta;
-            }
+            float d = (float)distance;
+            if (d < TOF_MIN_DIST_MM) d = TOF_MIN_DIST_MM;
+            if (d > TOF_MAX_DIST_MM) d = TOF_MAX_DIST_MM;
+            validDists[validCount++] = d;
         }
 
-        float rawDeltaMm = 0.0f;
-        float desiredAngle = filteredAngle;
-        uint32_t nowMs = millis();
+        float measuredDistMm = robustMinDistance(validDists, validCount);
+        float t = (TOF_MAX_DIST_MM - measuredDistMm) / (TOF_MAX_DIST_MM - TOF_MIN_DIST_MM);
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        if (bridgeIsServoInverted()) {
+            t = 1.0f - t;
+        }
+        float rawAngle = SERVO_MIN_ANGLE_DEG + t * (SERVO_MAX_ANGLE_DEG - SERVO_MIN_ANGLE_DEG);
 
-        if (activeZones >= TOF_MIN_ACTIVE_ZONES) {
-            lastValidTargetMs = nowMs;
-            float posPeak = robustPeak(posDeltas, posCount);
-            float negPeak = robustPeak(negDeltas, negCount);
-            rawDeltaMm = (posPeak >= negPeak) ? posPeak : -negPeak;
-
-            float effectiveDeltaMm = 0.0f;
-            if (fabsf(rawDeltaMm) > TOF_DEADZONE_MM) {
-                effectiveDeltaMm = (rawDeltaMm > 0.0f)
-                    ? (rawDeltaMm - TOF_DEADZONE_MM)
-                    : (rawDeltaMm + TOF_DEADZONE_MM);
-            }
-
-            float norm = effectiveDeltaMm / TOF_FULL_SCALE_DELTA_MM;
-            if (norm > 1.0f) norm = 1.0f;
-            if (norm < -1.0f) norm = -1.0f;
-#if INVERT_SERVO_DIRECTION
-            norm = -norm;
-#endif
-            desiredAngle = SERVO_CENTER_DEG + norm * ((SERVO_MAX_ANGLE_DEG - SERVO_MIN_ANGLE_DEG) * 0.5f);
-        } else if ((nowMs - lastValidTargetMs) >= NO_TARGET_CENTER_MS) {
-            desiredAngle = SERVO_CENTER_DEG;
+        if (!hasFirstReading) {
+            filteredAngle = rawAngle;
+            hasFirstReading = true;
+        } else {
+            filteredAngle = (SERVO_SMOOTH_ALPHA * rawAngle) + ((1.0f - SERVO_SMOOTH_ALPHA) * filteredAngle);
         }
 
-        filteredAngle = (SERVO_ANGLE_ALPHA * desiredAngle) + ((1.0f - SERVO_ANGLE_ALPHA) * filteredAngle);
-        if (desiredAngle == SERVO_CENTER_DEG && fabsf(filteredAngle - SERVO_CENTER_DEG) < 1.0f) {
-            filteredAngle = SERVO_CENTER_DEG;
-        }
+        lastRawAngle = rawAngle;
+        outRawAngle = rawAngle;
+        outFilteredAngle = filteredAngle;
 
-        bool shouldSend = (fabsf(filteredAngle - lastSentAngle) >= SERVO_MIN_DELTA_DEG) ||
-                          (filteredAngle == SERVO_CENTER_DEG && lastSentAngle != SERVO_CENTER_DEG);
-        if (shouldSend) {
-            lastSentAngle = filteredAngle;
-            outAngle = filteredAngle;
-        }
+        bridgeUpdateTofTelemetry(true, zonesMm, zonesStatus, (uint8_t)validCount,
+                                 measuredDistMm, consecutiveErrors, recoveryCount, lastFrameMs);
 
 #if ENABLE_RESULTS_PRINT
+        uint32_t nowMs = millis();
         if (nowMs - lastPrintMs >= SENSOR_PRINT_INTERVAL_MS) {
             lastPrintMs = nowMs;
-            printMatrixDebug(false, rawDeltaMm, activeZones, desiredAngle, filteredAngle);
+            printMatrixDebug(measuredDistMm, validCount, filteredAngle);
         }
 #endif
 
-        return shouldSend;
+        return true;
     }
 };
+
+// ------------------------------------------------------------------
+// Motor Shield (ESP8266 L293D/L293DD via jumpers)
+// ------------------------------------------------------------------
+#if ENABLE_MOTORS
+RoutineName g_activeRoutine = RoutineName::NONE;
+
+class MotorController {
+private:
+    int currentSpeedA = 0;
+    int currentSpeedB = 0;
+    int defaultSpeed = MOTOR_DEFAULT_SPEED;
+    uint32_t steerActiveSinceMs = 0;
+    bool kickActive = false;
+    bool steerCutoff = false;
+    int lastCutoffSign = 0;
+
+    static int clampSpeed(int v, int minV, int maxV) {
+        if (v < minV) return minV;
+        if (v > maxV) return maxV;
+        return v;
+    }
+
+    static void applyChannel(uint8_t dirPin, uint8_t ledcCh, bool invertDir, int speed, int &outStored) {
+        int clamped = clampSpeed(speed, -255, 255);
+        bool forward = (clamped >= 0);
+        if (invertDir) forward = !forward;
+
+        uint32_t absSpd = (uint32_t)(clamped >= 0 ? clamped : -clamped);
+        uint32_t duty = (absSpd >= 255U) ? 256U : absSpd;  // 256 = 100% HIGH contínuo em LEDC 8 bits
+
+        digitalWrite(dirPin, forward ? HIGH : LOW);
+        ledcWrite(ledcCh, duty);
+        outStored = clamped;
+    }
+
+public:
+    void begin() {
+        pinMode(MOTOR_A_DIR_PIN, OUTPUT);
+        pinMode(MOTOR_B_DIR_PIN, OUTPUT);
+        digitalWrite(MOTOR_A_DIR_PIN, LOW);
+        digitalWrite(MOTOR_B_DIR_PIN, LOW);
+
+        ledcSetup(MOTOR_A_LEDC_CHANNEL, MOTOR_PWM_FREQ_HZ, MOTOR_PWM_RES_BITS);
+        ledcAttachPin(MOTOR_A_PWM_PIN, MOTOR_A_LEDC_CHANNEL);
+        ledcSetup(MOTOR_B_LEDC_CHANNEL, MOTOR_PWM_FREQ_HZ, MOTOR_PWM_RES_BITS);
+        ledcAttachPin(MOTOR_B_PWM_PIN, MOTOR_B_LEDC_CHANNEL);
+
+        stop();
+    }
+
+    void setMotorA(int speed) {
+        int clamped = clampSpeed(speed, -255, 255);
+        int absSpd = (clamped >= 0) ? clamped : -clamped;
+        if (MOTOR_A_KICK_MS > 0 && currentSpeedA == 0 && absSpd > 0 && absSpd < MOTOR_A_KICK_SPEED) {
+            int kick = (clamped > 0) ? MOTOR_A_KICK_SPEED : -MOTOR_A_KICK_SPEED;
+            kickActive = true;
+            applyChannel(MOTOR_A_DIR_PIN, MOTOR_A_LEDC_CHANNEL, (MOTOR_A_INVERT_DIR != 0), kick, currentSpeedA);
+            bridgeUpdateMotorTelemetry(true, currentSpeedA, currentSpeedB, defaultSpeed,
+                                       kickActive, getSteerHoldMs(), MOTOR_STEER_MAX_HOLD_MS,
+                                       steerCutoff, g_activeRoutine);
+
+            uint32_t kickRemaining = MOTOR_A_KICK_MS;
+            while (kickRemaining > 0) {
+                esp_task_wdt_reset();
+                if (g_estopRequested.load()) {
+                    applyChannel(MOTOR_A_DIR_PIN, MOTOR_A_LEDC_CHANNEL, (MOTOR_A_INVERT_DIR != 0), 0, currentSpeedA);
+                    kickActive = false;
+                    return;
+                }
+                uint32_t chunk = (kickRemaining < 20U) ? kickRemaining : 20U;
+                vTaskDelay(pdMS_TO_TICKS(chunk));
+                kickRemaining -= chunk;
+            }
+            esp_task_wdt_reset();
+            if (g_estopRequested.load()) {
+                applyChannel(MOTOR_A_DIR_PIN, MOTOR_A_LEDC_CHANNEL, (MOTOR_A_INVERT_DIR != 0), 0, currentSpeedA);
+                kickActive = false;
+                return;
+            }
+            kickActive = false;
+        }
+        applyChannel(MOTOR_A_DIR_PIN, MOTOR_A_LEDC_CHANNEL, (MOTOR_A_INVERT_DIR != 0), clamped, currentSpeedA);
+    }
+
+    void setMotorB(int speed) {
+        int clamped = clampSpeed(speed, -255, 255);
+        if (clamped == 0) {
+            steerCutoff = false;
+            lastCutoffSign = 0;
+            applyChannel(MOTOR_B_DIR_PIN, MOTOR_B_LEDC_CHANNEL, (MOTOR_B_INVERT_DIR != 0), 0, currentSpeedB);
+            steerActiveSinceMs = 0;
+            return;
+        }
+
+        if (steerCutoff) {
+            int newSign = (clamped > 0) ? 1 : -1;
+            if (newSign == lastCutoffSign) {
+                // Exige zerar (ou inverter sentido) antes de reenergizar após corte térmico
+                return;
+            }
+            steerCutoff = false;
+            lastCutoffSign = 0;
+        }
+
+        applyChannel(MOTOR_B_DIR_PIN, MOTOR_B_LEDC_CHANNEL, (MOTOR_B_INVERT_DIR != 0), clamped, currentSpeedB);
+        steerActiveSinceMs = (currentSpeedB != 0) ? millis() : 0;
+    }
+
+    bool checkSteeringTimeout() {
+        if (MOTOR_STEER_MAX_HOLD_MS > 0 && currentSpeedB != 0 &&
+            (millis() - steerActiveSinceMs) >= MOTOR_STEER_MAX_HOLD_MS) {
+            int cutoffDir = (currentSpeedB > 0) ? 1 : -1;
+            centerSteering();
+            steerCutoff = true;
+            lastCutoffSign = cutoffDir;
+            serialPrintf("[Motor] Direcao desenergizada por protecao (timeout %lu ms).\n",
+                         (unsigned long)MOTOR_STEER_MAX_HOLD_MS);
+            bridgeEmitEvent("warn", "motors",
+                            "Direcao desenergizada por protecao termica (%lu ms).",
+                            (unsigned long)MOTOR_STEER_MAX_HOLD_MS);
+            return true;
+        }
+        return false;
+    }
+
+    void setMotors(int speedA, int speedB) {
+        setMotorA(speedA);
+        setMotorB(speedB);
+    }
+
+    void stop() {
+        setMotors(0, 0);
+    }
+
+    // Canal A = Tração (frente/ré); Canal B = Direção dianteira
+    void forward(int spd) {
+        setMotorA(clampSpeed(spd, 0, 255));
+        setMotorB(0);
+    }
+
+    void backward(int spd) {
+        setMotorA(-clampSpeed(spd, 0, 255));
+        setMotorB(0);
+    }
+
+    void turnLeft(int spd) {
+        setMotorB(-clampSpeed(spd, 0, 255));
+    }
+
+    void turnRight(int spd) {
+        setMotorB(clampSpeed(spd, 0, 255));
+    }
+
+    void centerSteering() {
+        setMotorB(0);
+    }
+
+    void setDefaultSpeed(int spd) {
+        defaultSpeed = clampSpeed(spd, 0, 255);
+    }
+
+    int getSpeedA() const { return currentSpeedA; }
+    int getSpeedB() const { return currentSpeedB; }
+    int getDefaultSpeed() const { return defaultSpeed; }
+    uint32_t getSteerHoldMs() const {
+        return (currentSpeedB != 0) ? (millis() - steerActiveSinceMs) : 0;
+    }
+    bool isKickActive() const { return kickActive; }
+    bool isSteerCutoff() const { return steerCutoff; }
+};
+#endif
 
 // ------------------------------------------------------------------
 // Tasks
@@ -648,16 +898,21 @@ public:
 #if ENABLE_SERVO
 ServoController servoCtrl;
 #endif
+#if ENABLE_MOTORS
+MotorController motorCtrl;
+#endif
 MatrixToFSensor tofSensor;
 
 void vSensorTask(void *pvParameters) {
     esp_task_wdt_add(NULL);
-    float targetAngle = 90.0f;
+    float targetAngle = SERVO_MIN_ANGLE_DEG;
+    float rawAngle = SERVO_MIN_ANGLE_DEG;
 
     for (;;) {
         esp_task_wdt_reset();
 
         if (tofSensor.needsRecovery()) {
+            tofSensor.reportOfflineTelemetry();
             esp_task_wdt_reset();
             bool ok = tofSensor.recover();
             esp_task_wdt_reset();
@@ -667,9 +922,12 @@ void vSensorTask(void *pvParameters) {
             continue;
         }
 
-        if (tofSensor.readAndCalculateAngle(targetAngle)) {
+        if (tofSensor.readAndCalculateAngle(targetAngle, rawAngle)) {
+            g_lastTofRawAngle.store(rawAngle);
 #if ENABLE_SERVO
-            xQueueOverwrite(angleQueue, &targetAngle);
+            if (!bridgeIsServoManual()) {
+                xQueueOverwrite(angleQueue, &targetAngle);
+            }
 #endif
         }
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -680,26 +938,75 @@ void vSensorTask(void *pvParameters) {
 void vServoTask(void *pvParameters) {
     esp_task_wdt_add(NULL);
 
-    if (servoCtrl.isInitialized()) {
-        bool unusedTimeout = false;
-        servoCtrl.setAngle(TARGET_SERVO_CHANNEL, 90.0f, unusedTimeout);
-    }
-
+#if ENABLE_RESULTS_PRINT
+    float lastLoggedAngle = -999.0f;
+#endif
     float receivedAngle;
+    float lastAppliedAngle = 90.0f;
+    float lastRawTarget = 90.0f;
+    bool lastAppliedMirror = bridgeIsServoMirror();
+    bool hasApplied = false;
+    bool prevInitialized = servoCtrl.isInitialized();
+
+    auto publishDualServo = [](bool manualMode, bool mirror, float rawTarget, float deg1, uint16_t lockoutMs) {
+        if (deg1 < 0.0f) deg1 = 0.0f;
+        if (deg1 > 180.0f) deg1 = 180.0f;
+        float deg2 = computeServo2Angle(deg1, mirror);
+        uint16_t pulseUs1 = servoCtrl.angleToPulseUsPublic(deg1);
+        uint16_t ticks1   = servoCtrl.usToTicksPublic(pulseUs1);
+        uint16_t pulseUs2 = servoCtrl.angleToPulseUsPublic(deg2);
+        uint16_t ticks2   = servoCtrl.usToTicksPublic(pulseUs2);
+        bridgeUpdateServoTelemetry(true, servoCtrl.isInitialized(), manualMode, mirror,
+                                   rawTarget, deg1, pulseUs1, ticks1,
+                                   deg2, pulseUs2, ticks2, lockoutMs);
+    };
 
     for (;;) {
         esp_task_wdt_reset();
 
-        if (!servoCtrl.isInitialized() && servoCtrl.tryReconnect()) {
-            bool unusedTimeout = false;
-            servoCtrl.setAngle(TARGET_SERVO_CHANNEL, 90.0f, unusedTimeout);
+        if (!servoCtrl.isInitialized()) {
+            servoCtrl.tryReconnect();
+        }
+        bool nowInitialized = servoCtrl.isInitialized();
+        bool reconnected = (!prevInitialized && nowInitialized);
+        bool mirror = bridgeIsServoMirror();
+
+        if (bridgeIsServoManual()) {
+            float manualDeg = bridgeGetServoManualAngle();
+            if (manualDeg < 0.0f) manualDeg = 0.0f;
+            if (manualDeg > 180.0f) manualDeg = 180.0f;
+
+            if (!hasApplied || reconnected || fabsf(manualDeg - lastAppliedAngle) >= 0.2f ||
+                mirror != lastAppliedMirror) {
+                bool mutexTimeout = false;
+                float angle2 = computeServo2Angle(manualDeg, mirror);
+                if (servoCtrl.setAngles(TARGET_SERVO_CHANNEL, manualDeg,
+                                        TARGET_SERVO_CHANNEL_2, angle2, mutexTimeout)) {
+                    lastAppliedAngle = manualDeg;
+                    lastAppliedMirror = mirror;
+                    hasApplied = true;
+                }
+            }
+
+            lastRawTarget = manualDeg;
+            publishDualServo(true, mirror, manualDeg, manualDeg, SERVO_FIXED_DELAY_MS);
+            prevInitialized = servoCtrl.isInitialized();
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
         }
 
-        if (xQueueReceive(angleQueue, &receivedAngle, pdMS_TO_TICKS(250)) == pdTRUE) {
+        if (xQueueReceive(angleQueue, &receivedAngle, pdMS_TO_TICKS(100)) == pdTRUE) {
             bool mutexTimeout = false;
-            bool ok = servoCtrl.setAngle(TARGET_SERVO_CHANNEL, receivedAngle, mutexTimeout);
+            float angle2 = computeServo2Angle(receivedAngle, mirror);
+            bool ok = servoCtrl.setAngles(TARGET_SERVO_CHANNEL, receivedAngle,
+                                          TARGET_SERVO_CHANNEL_2, angle2, mutexTimeout);
 
             if (ok) {
+                lastAppliedAngle = receivedAngle;
+                lastAppliedMirror = mirror;
+                hasApplied = true;
+                lastRawTarget = g_lastTofRawAngle.load();
+
 #if ENABLE_SPEED_CALC
                 float speed = currentVehicleSpeedKmH.load();
                 int delayMs = 500 - (int)(4.5f * speed);
@@ -707,25 +1014,459 @@ void vServoTask(void *pvParameters) {
                 if (delayMs > 500) delayMs = 500;
 
 #if ENABLE_RESULTS_PRINT
-                serialPrintf("Target: %.1f deg | Speed: %.1f km/h | Lockout: %d ms\n",
-                             receivedAngle, speed, delayMs);
+                if (fabsf(receivedAngle - lastLoggedAngle) >= 1.0f) {
+                    lastLoggedAngle = receivedAngle;
+                    serialPrintf("Target: %.1f deg | S2: %.1f deg | Speed: %.1f km/h | Lockout: %d ms\n",
+                                 receivedAngle, angle2, speed, delayMs);
+                }
 #endif
 #else
                 int delayMs = SERVO_FIXED_DELAY_MS;
 #if ENABLE_RESULTS_PRINT
-                serialPrintf("Target: %.1f deg | Speed: OFF | Delay: %d ms\n",
-                             receivedAngle, delayMs);
+                if (fabsf(receivedAngle - lastLoggedAngle) >= 1.0f) {
+                    lastLoggedAngle = receivedAngle;
+                    serialPrintf("Target: %.1f deg | S2: %.1f deg | Speed: OFF | Delay: %d ms\n",
+                                 receivedAngle, angle2, delayMs);
+                }
 #endif
 #endif
 
+                publishDualServo(false, mirror, lastRawTarget, receivedAngle, (uint16_t)delayMs);
+                prevInitialized = servoCtrl.isInitialized();
                 vTaskDelay(pdMS_TO_TICKS(delayMs));
             } else if (mutexTimeout) {
                 // Reenfileira apenas se a fila ainda estiver vazia (não sobrescreve ângulo mais novo)
                 xQueueSend(angleQueue, &receivedAngle, 0);
                 serialPrintln("ServoTask: barramento I2C ocupado, adiando comando.");
+                prevInitialized = servoCtrl.isInitialized();
                 vTaskDelay(pdMS_TO_TICKS(50));
+            } else {
+                lastRawTarget = g_lastTofRawAngle.load();
+                publishDualServo(false, lastAppliedMirror, lastRawTarget, lastAppliedAngle, SERVO_FIXED_DELAY_MS);
+                prevInitialized = servoCtrl.isInitialized();
+            }
+        } else {
+            if (hasApplied && (reconnected || mirror != lastAppliedMirror)) {
+                bool mutexTimeout = false;
+                float angle2 = computeServo2Angle(lastAppliedAngle, mirror);
+                if (servoCtrl.setAngles(TARGET_SERVO_CHANNEL, lastAppliedAngle,
+                                        TARGET_SERVO_CHANNEL_2, angle2, mutexTimeout)) {
+                    lastAppliedMirror = mirror;
+                }
+            }
+            publishDualServo(false, mirror, lastRawTarget, lastAppliedAngle, SERVO_FIXED_DELAY_MS);
+            prevInitialized = servoCtrl.isInitialized();
+        }
+    }
+}
+#endif
+
+#if ENABLE_MOTORS
+static MotorCmdSource g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+
+static void publishMotorTelemetry() {
+    bridgeUpdateMotorTelemetry(
+        true,
+        motorCtrl.getSpeedA(),
+        motorCtrl.getSpeedB(),
+        motorCtrl.getDefaultSpeed(),
+        motorCtrl.isKickActive(),
+        motorCtrl.getSteerHoldMs(),
+        MOTOR_STEER_MAX_HOLD_MS,
+        motorCtrl.isSteerCutoff(),
+        g_activeRoutine
+    );
+}
+
+void printMotorHelp() {
+    serialPrintRaw(
+        "\n--- Controle Motor Shield via Serial (pressione Enter) ---\n"
+        "  Motor A = Tracao (padrao 100/255) | Motor B = Direcao (padrao 255/255)\n"
+        "  w [0-255]      -> Frente (Motor A, centraliza B=0)\n"
+        "  s [0-255]      -> Re (Motor A, centraliza B=0)\n"
+        "  a [0-255]      -> Esterçar esquerda (Motor B, padrao 255)\n"
+        "  d [0-255]      -> Esterçar direita (Motor B, padrao 255)\n"
+        "  c              -> Centralizar rodas dianteiras (Motor B=0)\n"
+        "  x | 0 | stop   -> Parar ambos os motores (A=0, B=0)\n"
+        "  v <0-255>      -> Definir velocidade padrao da tracao (Motor A)\n"
+        "  ma <-255..255> -> Controlar apenas Motor A (tracao)\n"
+        "  mb <-255..255> -> Controlar apenas Motor B (direcao)\n"
+        "  m <A> <B>      -> Controlar Motor A e B (-255..255)\n"
+        "  t | test [spd] -> Rotina completa (tracao spd=100, direcao 255)\n"
+        "  tr | rodas [spd]-> Teste apenas das rodas dianteiras (Motor B, padrao 255)\n"
+        "  p              -> Status atual dos motores\n"
+        "  h | ?          -> Mostrar esta ajuda\n"
+        "----------------------------------------------------------\n"
+    );
+}
+
+static bool checkMotorAbortSerial() {
+    while (Serial.available() > 0) {
+        int ch = Serial.read();
+        if (ch == 'x' || ch == 'X' || ch == '0' || ch == ' ') {
+            motorCtrl.stop();
+            while (Serial.available() > 0) Serial.read();
+            bridgeTriggerEstop(MotorCmdSource::SERIAL_SRC);
+            g_estopRequested.store(false);
+            bridgeClearMotorCmdQueue();
+            g_activeRoutine = RoutineName::NONE;
+            g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+            publishMotorTelemetry();
+            serialPrintln("[Motor TEST] Abortado pelo usuario! Motores parados (A=0, B=0).");
+            bridgeEmitEvent("warn", "motors", "Rotina abortada via Serial (A=0, B=0).");
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool checkMotorAbortAll() {
+    if (checkMotorAbortSerial()) {
+        return true;
+    }
+    if (g_estopRequested.exchange(false)) {
+        motorCtrl.stop();
+        bridgeClearMotorCmdQueue();
+        g_activeRoutine = RoutineName::NONE;
+        publishMotorTelemetry();
+        serialPrintln("[Motor TEST] Abortado por E-STOP! Motores parados (A=0, B=0).");
+        bridgeEmitEvent("warn", "motors", "Parada de emergencia executada durante rotina (A=0, B=0).");
+        return true;
+    }
+    MotorCmd cmd;
+    while (bridgeReceiveMotorCmd(cmd, 0)) {
+        if (cmd.type == MotorCmdType::CMD_ESTOP ||
+            (cmd.type == MotorCmdType::CMD_ROUTINE && cmd.routine == RoutineName::ABORT)) {
+            motorCtrl.stop();
+            g_estopRequested.store(false);
+            bridgeClearMotorCmdQueue();
+            g_activeRoutine = RoutineName::NONE;
+            publishMotorTelemetry();
+            serialPrintln("[Motor TEST] Rotina abortada via Web! Motores parados (A=0, B=0).");
+            bridgeEmitEvent("warn", "motors", "Rotina abortada via Web (A=0, B=0).");
+            return true;
+        }
+        if (cmd.type == MotorCmdType::CMD_SET_DEFAULT_SPEED) {
+            motorCtrl.setDefaultSpeed(cmd.speed);
+        }
+    }
+    return false;
+}
+
+static bool motorTestDelayMs(uint32_t durationMs) {
+    const uint32_t stepMs = 50;
+    uint32_t elapsed = 0;
+    publishMotorTelemetry();
+    if (checkMotorAbortAll()) return false;
+    while (elapsed < durationMs) {
+        esp_task_wdt_reset();
+        uint32_t chunk = ((durationMs - elapsed) < stepMs) ? (durationMs - elapsed) : stepMs;
+        vTaskDelay(pdMS_TO_TICKS(chunk));
+        elapsed += chunk;
+        publishMotorTelemetry();
+        if (checkMotorAbortAll()) return false;
+    }
+    esp_task_wdt_reset();
+    return true;
+}
+
+void runMotorTestRoutine(int targetSpeed) {
+    if (targetSpeed < 0) targetSpeed = -targetSpeed;
+    if (targetSpeed > 255) targetSpeed = 255;
+
+    g_activeRoutine = RoutineName::TEST;
+    publishMotorTelemetry();
+    serialPrintf("[Motor TEST] Iniciando rotina (tracao=%d, direcao=%d) | Envie 'x', '0' ou Espaco para abortar.\n",
+                 targetSpeed, MOTOR_STEERING_SPEED);
+    bridgeEmitEvent("info", "motors", "Rotina TEST iniciada (tracao=%d).", targetSpeed);
+
+    // 1. Tracao para frente por 3 segundos (direcao centralizada)
+    serialPrintf("[Motor TEST] 1/5 Frente (A=+%d, B=0) por 3 s...\n", targetSpeed);
+    motorCtrl.forward(targetSpeed);
+    if (!motorTestDelayMs(3000)) return;
+
+    // 2. Tracao para re por 3 segundos
+    serialPrintf("[Motor TEST] 2/5 Re (A=-%d, B=0) por 3 s...\n", targetSpeed);
+    motorCtrl.backward(targetSpeed);
+    if (!motorTestDelayMs(3000)) return;
+
+    // 3. Para
+    serialPrintln("[Motor TEST] 3/5 Parando (A=0, B=0)...");
+    motorCtrl.stop();
+    if (!motorTestDelayMs(500)) return;
+
+    // 4. Esterça para a direita (Motor B) e centraliza
+    serialPrintf("[Motor TEST] 4/5 Direita (A=0, B=+%d) por 1.0 s...\n", MOTOR_STEERING_SPEED);
+    motorCtrl.turnRight(MOTOR_STEERING_SPEED);
+    if (!motorTestDelayMs(1000)) return;
+    motorCtrl.centerSteering();
+    if (!motorTestDelayMs(500)) return;
+
+    // 5. Esterça para a esquerda (Motor B)
+    serialPrintf("[Motor TEST] 5/5 Esquerda (A=0, B=-%d) por 1.0 s...\n", MOTOR_STEERING_SPEED);
+    motorCtrl.turnLeft(MOTOR_STEERING_SPEED);
+    if (!motorTestDelayMs(1000)) return;
+
+    // Encerra com motores parados
+    motorCtrl.stop();
+    g_activeRoutine = RoutineName::NONE;
+    publishMotorTelemetry();
+    serialPrintln("[Motor TEST] Rotina encerrada. Motores parados (A=0, B=0).");
+    bridgeEmitEvent("info", "motors", "Rotina TEST concluida (A=0, B=0).");
+}
+
+void runSteeringTestRoutine(int targetSpeed) {
+    if (targetSpeed < 0) targetSpeed = -targetSpeed;
+    if (targetSpeed > 255) targetSpeed = 255;
+
+    uint32_t duty = (targetSpeed >= 255) ? 256U : (uint32_t)targetSpeed;
+    const char *posLevel = (MOTOR_B_INVERT_DIR != 0) ? "LOW" : "HIGH";
+    const char *negLevel = (MOTOR_B_INVERT_DIR != 0) ? "HIGH" : "LOW";
+
+    g_activeRoutine = RoutineName::RODAS;
+    motorCtrl.setMotorA(0);
+    publishMotorTelemetry();
+    serialPrintf("[Rodas TEST] Iniciando teste de direcao no Motor B (PWM=%d) | Envie 'x', '0' ou Espaco para abortar.\n",
+                 targetSpeed);
+    bridgeEmitEvent("info", "motors", "Rotina RODAS iniciada (pwm=%d).", targetSpeed);
+
+    // 1. Pulso positivo para identificar o primeiro lado
+    serialPrintf("[Rodas TEST] 1/4 Motor B POSITIVO (+%d) por 0.8 s (PWM=GPIO%d duty=%lu, DIR=GPIO%d=%s) -> observe o lado!\n",
+                 targetSpeed, MOTOR_B_PWM_PIN, (unsigned long)duty, MOTOR_B_DIR_PIN, posLevel);
+    motorCtrl.setMotorB(targetSpeed);
+    if (!motorTestDelayMs(800)) return;
+
+    // 2. Desliga para verificar se ha mola de retorno ao centro
+    serialPrintln("[Rodas TEST] 2/4 Motor B DESLIGADO (0) por 1.5 s -> voltou ao centro?");
+    motorCtrl.setMotorB(0);
+    if (!motorTestDelayMs(1500)) return;
+
+    // 3. Pulso negativo para identificar o lado oposto
+    serialPrintf("[Rodas TEST] 3/4 Motor B NEGATIVO (-%d) por 0.8 s (PWM=GPIO%d duty=%lu, DIR=GPIO%d=%s) -> observe o lado oposto!\n",
+                 targetSpeed, MOTOR_B_PWM_PIN, (unsigned long)duty, MOTOR_B_DIR_PIN, negLevel);
+    motorCtrl.setMotorB(-targetSpeed);
+    if (!motorTestDelayMs(800)) return;
+
+    // 4. Desliga novamente para confirmar retorno ao centro
+    serialPrintln("[Rodas TEST] 4/4 Motor B DESLIGADO (0) por 1.5 s -> voltou ao centro?");
+    motorCtrl.setMotorB(0);
+    if (!motorTestDelayMs(1500)) return;
+
+    motorCtrl.stop();
+    g_activeRoutine = RoutineName::NONE;
+    publishMotorTelemetry();
+    serialPrintln("[Rodas TEST] Teste das rodas encerrado (A=0, B=0).");
+    bridgeEmitEvent("info", "motors", "Rotina RODAS concluida (A=0, B=0).");
+}
+
+void handleMotorCommand(const char *line) {
+    char cmd[16] = {0};
+    int arg1 = 0;
+    int arg2 = 0;
+    int n = sscanf(line, " %15s %d %d", cmd, &arg1, &arg2);
+    if (n < 1) return;
+
+    for (size_t i = 0; cmd[i] != '\0'; i++) {
+        cmd[i] = (char)tolower((unsigned char)cmd[i]);
+    }
+
+    if (strcmp(cmd, "w") == 0) {
+        int spd = (n >= 2) ? arg1 : motorCtrl.getDefaultSpeed();
+        g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+        motorCtrl.forward(spd);
+        serialPrintf("[Motor] FRENTE | A=%+d, B=%+d\n", motorCtrl.getSpeedA(), motorCtrl.getSpeedB());
+    } else if (strcmp(cmd, "s") == 0) {
+        int spd = (n >= 2) ? arg1 : motorCtrl.getDefaultSpeed();
+        g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+        motorCtrl.backward(spd);
+        serialPrintf("[Motor] RE | A=%+d, B=%+d\n", motorCtrl.getSpeedA(), motorCtrl.getSpeedB());
+    } else if (strcmp(cmd, "a") == 0) {
+        int spd = (n >= 2) ? arg1 : MOTOR_STEERING_SPEED;
+        g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+        motorCtrl.turnLeft(spd);
+        serialPrintf("[Motor] ESQUERDA | A=%+d, B=%+d\n", motorCtrl.getSpeedA(), motorCtrl.getSpeedB());
+    } else if (strcmp(cmd, "d") == 0) {
+        int spd = (n >= 2) ? arg1 : MOTOR_STEERING_SPEED;
+        g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+        motorCtrl.turnRight(spd);
+        serialPrintf("[Motor] DIREITA | A=%+d, B=%+d\n", motorCtrl.getSpeedA(), motorCtrl.getSpeedB());
+    } else if (strcmp(cmd, "c") == 0) {
+        g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+        motorCtrl.centerSteering();
+        serialPrintf("[Motor] DIRECAO CENTRALIZADA | A=%+d, B=0\n", motorCtrl.getSpeedA());
+    } else if (strcmp(cmd, "x") == 0 || strcmp(cmd, "0") == 0 || strcmp(cmd, "stop") == 0) {
+        motorCtrl.stop();
+        bridgeTriggerEstop(MotorCmdSource::SERIAL_SRC);
+        g_estopRequested.store(false);
+        bridgeClearMotorCmdQueue();
+        g_activeRoutine = RoutineName::NONE;
+        g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+        serialPrintln("[Motor] PARADO | A=0, B=0");
+        publishMotorTelemetry();
+    } else if (strcmp(cmd, "v") == 0) {
+        if (n >= 2) {
+            motorCtrl.setDefaultSpeed(arg1);
+            serialPrintf("[Motor] Velocidade padrao: %d\n", motorCtrl.getDefaultSpeed());
+        } else {
+            serialPrintln("[Motor] Uso: v <0-255>");
+        }
+    } else if (strcmp(cmd, "ma") == 0) {
+        if (n >= 2) {
+            g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+            motorCtrl.setMotorA(arg1);
+            serialPrintf("[Motor] Motor A=%+d (B=%+d)\n", motorCtrl.getSpeedA(), motorCtrl.getSpeedB());
+        } else {
+            serialPrintln("[Motor] Uso: ma <-255..255>");
+        }
+    } else if (strcmp(cmd, "mb") == 0) {
+        if (n >= 2) {
+            g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+            motorCtrl.setMotorB(arg1);
+            serialPrintf("[Motor] Motor B=%+d (A=%+d)\n", motorCtrl.getSpeedB(), motorCtrl.getSpeedA());
+        } else {
+            serialPrintln("[Motor] Uso: mb <-255..255>");
+        }
+    } else if (strcmp(cmd, "m") == 0) {
+        if (n >= 3) {
+            g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+            motorCtrl.setMotors(arg1, arg2);
+            serialPrintf("[Motor] MANUAL | A=%+d, B=%+d\n", motorCtrl.getSpeedA(), motorCtrl.getSpeedB());
+        } else {
+            serialPrintln("[Motor] Uso: m <A -255..255> <B -255..255>");
+        }
+    } else if (strcmp(cmd, "t") == 0 || strcmp(cmd, "test") == 0) {
+        int spd = (n >= 2) ? arg1 : motorCtrl.getDefaultSpeed();
+        g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+        runMotorTestRoutine(spd);
+    } else if (strcmp(cmd, "tr") == 0 || strcmp(cmd, "rodas") == 0) {
+        int spd = (n >= 2) ? arg1 : MOTOR_STEERING_SPEED;
+        g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+        runSteeringTestRoutine(spd);
+    } else if (strcmp(cmd, "p") == 0) {
+        serialPrintf("[Motor] Status: A=%+d, B=%+d | Vel padrao=%d\n",
+                     motorCtrl.getSpeedA(), motorCtrl.getSpeedB(), motorCtrl.getDefaultSpeed());
+    } else if (strcmp(cmd, "h") == 0 || strcmp(cmd, "?") == 0) {
+        printMotorHelp();
+    } else {
+        serialPrintf("[Motor] Comando invalido: '%s'. Digite 'h' para ajuda.\n", line);
+    }
+}
+
+static void handleBridgeMotorCmd(const MotorCmd &cmd) {
+    switch (cmd.type) {
+        case MotorCmdType::CMD_ESTOP:
+            motorCtrl.stop();
+            g_estopRequested.store(false);
+            bridgeClearMotorCmdQueue();
+            g_activeRoutine = RoutineName::NONE;
+            g_lastActiveDriveSource = cmd.source;
+            serialPrintln("[Motor] E-STOP via bridge (A=0, B=0).");
+            bridgeEmitEvent("warn", "motors", "Parada de emergencia executada (A=0, B=0).");
+            break;
+
+        case MotorCmdType::CMD_DRIVE:
+            g_lastActiveDriveSource = cmd.source;
+            motorCtrl.setMotors(cmd.motor_a, cmd.motor_b);
+            break;
+
+        case MotorCmdType::CMD_SET_DEFAULT_SPEED:
+            motorCtrl.setDefaultSpeed(cmd.speed);
+            break;
+
+        case MotorCmdType::CMD_CENTER:
+            g_lastActiveDriveSource = cmd.source;
+            motorCtrl.centerSteering();
+            break;
+
+        case MotorCmdType::CMD_ROUTINE:
+            if (cmd.routine == RoutineName::TEST) {
+                int spd = (cmd.speed > 0) ? cmd.speed : motorCtrl.getDefaultSpeed();
+                g_lastActiveDriveSource = cmd.source;
+                runMotorTestRoutine(spd);
+            } else if (cmd.routine == RoutineName::RODAS) {
+                int spd = (cmd.speed > 0) ? cmd.speed : MOTOR_STEERING_SPEED;
+                g_lastActiveDriveSource = cmd.source;
+                runSteeringTestRoutine(spd);
+            } else if (cmd.routine == RoutineName::ABORT) {
+                motorCtrl.stop();
+                g_activeRoutine = RoutineName::NONE;
+            }
+            break;
+    }
+}
+
+void vMotorControlTask(void *pvParameters) {
+    esp_task_wdt_add(NULL);
+    printMotorHelp();
+
+    char lineBuf[64];
+    size_t lineLen = 0;
+
+    for (;;) {
+        esp_task_wdt_reset();
+
+        // Prioridade máxima: E-Stop atômico
+        if (g_estopRequested.exchange(false)) {
+            motorCtrl.stop();
+            bridgeClearMotorCmdQueue();
+            g_activeRoutine = RoutineName::NONE;
+            serialPrintln("[Motor] E-STOP executado (A=0, B=0).");
+            bridgeEmitEvent("warn", "motors", "Parada de emergencia executada (A=0, B=0).");
+            publishMotorTelemetry();
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
+        motorCtrl.checkSteeringTimeout();
+
+        while (Serial.available() > 0) {
+            int ch = Serial.read();
+            if (ch < 0) break;
+
+            if (ch == '\r' || ch == '\n') {
+                if (lineLen > 0) {
+                    lineBuf[lineLen] = '\0';
+                    handleMotorCommand(lineBuf);
+                    lineLen = 0;
+                }
+            } else if (ch == '\b' || ch == 127) {
+                if (lineLen > 0) lineLen--;
+            } else if (lineLen < sizeof(lineBuf) - 1) {
+                lineBuf[lineLen++] = (char)ch;
             }
         }
+
+        MotorCmd cmd;
+        while (!g_estopRequested.load() && bridgeReceiveMotorCmd(cmd, 0)) {
+            handleBridgeMotorCmd(cmd);
+            if (cmd.type == MotorCmdType::CMD_ESTOP) {
+                break;
+            }
+        }
+
+        if (g_estopRequested.exchange(false)) {
+            motorCtrl.stop();
+            bridgeClearMotorCmdQueue();
+            g_activeRoutine = RoutineName::NONE;
+            serialPrintln("[Motor] E-STOP executado (A=0, B=0).");
+            bridgeEmitEvent("warn", "motors", "Parada de emergencia executada (A=0, B=0).");
+        }
+
+        // Dead-Man Switch (500 ms) para condução ativa via WebSocket
+        if ((motorCtrl.getSpeedA() != 0 || motorCtrl.getSpeedB() != 0) &&
+            g_lastActiveDriveSource == MotorCmdSource::WS_SRC) {
+            if (bridgeGetWsClientCount() == 0 ||
+                (millis() - bridgeGetLastWsHeartbeatMs()) > 500) {
+                motorCtrl.stop();
+                g_lastActiveDriveSource = MotorCmdSource::SERIAL_SRC;
+                serialPrintln("[Motor] Dead-Man Switch: motores parados por perda de sinal WebSocket (>500 ms).");
+                bridgeEmitEvent("warn", "motors",
+                                "Dead-Man Switch: motores parados por perda de sinal WebSocket (>500 ms).");
+            }
+        }
+
+        publishMotorTelemetry();
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
 #endif
@@ -737,7 +1478,14 @@ void setup() {
     Serial.begin(115200);
     delay(500);
 
-    // 100 kHz durante o upload de firmware do ToF; sobe para 400 kHz depois
+    esp_reset_reason_t reason = esp_reset_reason();
+    if (reason == ESP_RST_BROWNOUT) {
+        Serial.println("AVISO: ESP32 reiniciou por BROWNOUT (queda de tensao). Verifique a fonte externa 5V do servo!");
+    } else if (reason == ESP_RST_TASK_WDT) {
+        Serial.println("AVISO: ESP32 reiniciou por Watchdog (TWDT).");
+    }
+
+    // Barramento I2C em 100 kHz (maior imunidade a ruido na protoboard)
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, 100000UL);
 
     i2cMutex = xSemaphoreCreateMutex();
@@ -748,6 +1496,9 @@ void setup() {
         delay(2000);
         ESP.restart();
     }
+
+    bridgeInit();
+    SystemConfig cfg = bridgeGetConfig();
 
     i2cScan();  // deve listar 0x29 (ToF) e 0x40 (PCA9685)
 
@@ -768,6 +1519,7 @@ void setup() {
         serialPrintln("VL53L5CX OK.");
     } else {
         Wire.setClock(I2C_CLOCK_SPEED);
+        tofSensor.reportOfflineTelemetry();
         serialPrintln("Aviso: VL53L5CX nao respondeu no boot; SensorTask continuara tentando.");
     }
 
@@ -784,23 +1536,52 @@ void setup() {
         }
     }
     if (servoOk) {
-        serialPrintln("PCA9685 OK.");
+        serialPrintln("PCA9685 OK (Servo 1: CH0, Servo 2: CH1).");
     } else {
         serialPrintln("Aviso: PCA9685 nao respondeu no boot; ServoTask continuara tentando.");
     }
+    {
+        float initAngle1 = cfg.servo_manual_mode ? cfg.servo_manual_angle_deg : SERVO_MIN_ANGLE_DEG;
+        if (initAngle1 < 0.0f) initAngle1 = 0.0f;
+        if (initAngle1 > 180.0f) initAngle1 = 180.0f;
+        float initAngle2 = computeServo2Angle(initAngle1, cfg.servo_mirror);
+        uint16_t initUs1 = servoCtrl.angleToPulseUsPublic(initAngle1);
+        uint16_t initTicks1 = servoCtrl.usToTicksPublic(initUs1);
+        uint16_t initUs2 = servoCtrl.angleToPulseUsPublic(initAngle2);
+        uint16_t initTicks2 = servoCtrl.usToTicksPublic(initUs2);
+        bridgeUpdateServoTelemetry(true, servoOk, cfg.servo_manual_mode, cfg.servo_mirror,
+                                   initAngle1, initAngle1, initUs1, initTicks1,
+                                   initAngle2, initUs2, initTicks2,
+                                   SERVO_FIXED_DELAY_MS);
+    }
 #else
     serialPrintln("Controle do servo DESATIVADO temporariamente (ENABLE_SERVO=0).");
+    bridgeUpdateServoTelemetry(false, false, false, cfg.servo_mirror,
+                               90.0f, 90.0f, 1500, 307,
+                               90.0f, 1500, 307, SERVO_FIXED_DELAY_MS);
 #endif
 
 #if !ENABLE_RESULTS_PRINT
     serialPrintln("Prints de resultados DESATIVADOS (ENABLE_RESULTS_PRINT=0).");
 #endif
 
+#if ENABLE_MOTORS
+    motorCtrl.begin();
+    motorCtrl.setDefaultSpeed(cfg.motor_default_speed);
+    publishMotorTelemetry();
+    serialPrintln("Motor Shield OK (Tracao A: PWM=27, DIR=26 | Direcao B: PWM=25, DIR=33).");
+#else
+    serialPrintln("Controle de motores DESATIVADO (ENABLE_MOTORS=0).");
+    bridgeUpdateMotorTelemetry(false, 0, 0, 100, false, 0, MOTOR_STEER_MAX_HOLD_MS, false, RoutineName::NONE);
+#endif
+
 #if ENABLE_SPEED_CALC
     pinMode(ENCODER_PIN, INPUT);  // pull-up externo no GPIO34
     attachInterrupt(digitalPinToInterrupt(ENCODER_PIN), encoderISR, RISING);
+    bridgeUpdateVehicleTelemetry(true, 0.0f, 0);
 #else
     serialPrintln("Calculo de velocidade DESATIVADO (ENABLE_SPEED_CALC=0).");
+    bridgeUpdateVehicleTelemetry(false, 0.0f, 0);
 #endif
 
     esp_task_wdt_init(WDT_TIMEOUT_SECONDS, true);
@@ -808,10 +1589,15 @@ void setup() {
 #if ENABLE_SERVO
     xTaskCreatePinnedToCore(vServoTask, "ServoTask", 4096, NULL, 2, NULL, 1);
 #endif
+#if ENABLE_MOTORS
+    xTaskCreatePinnedToCore(vMotorControlTask, "MotorControlTask", MOTOR_TASK_STACK_BYTES, NULL, 1, NULL, 1);
+#endif
     xTaskCreatePinnedToCore(vSensorTask, "SensorTask", 8192, NULL, 1, NULL, 1);
 #if ENABLE_SPEED_CALC
     xTaskCreatePinnedToCore(vSpeedCalculationTask, "SpeedTask", SPEED_TASK_STACK_BYTES, NULL, 1, NULL, 1);
 #endif
+
+    webServerInit();
 }
 
 void loop() {
