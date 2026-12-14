@@ -8,9 +8,9 @@ import {
   HW_CONSTANTS,
   angleToPulseUs,
   clamp,
+  computeCalibratedServoAngle,
   computeLockoutMs,
-  computeServo2Angle,
-  distanceToTargetAngle,
+  distanceToNormalizedHeight,
   isValidToFStatus,
   pulseUsToTicks,
   robustMinDistance,
@@ -28,11 +28,11 @@ export function createSimulator({ onTelemetry, onEvent } = {}) {
 
   let simConfig = {
     scenario: 'wave',
-    obstacleDistMm: 110,
+    obstacleDistMm: HW_CONSTANTS.TOF_GROUND_REF_MM,
     obstacleCol: 1,
     obstacleRow: 1,
     simulateEncoder: false,
-    servoInvert: true,
+    servoInvert: HW_CONSTANTS.INVERT_SERVO_DIRECTION,
     servoMirror: HW_CONSTANTS.SERVO_2_MIRROR,
   };
 
@@ -42,12 +42,32 @@ export function createSimulator({ onTelemetry, onEvent } = {}) {
   let startedAtMs = 0;
   let lastSubstepAtMs = 0;
 
-  // Estado do servo (ESP32 ServoController / MatrixToFSensor)
+  // Estado dos servos (faixas calibradas independentes + manual independente)
   let servoMode = 'auto';
-  let manualTargetDeg = HW_CONSTANTS.SERVO_MAX_ANGLE_DEG;
-  let rawTargetDeg = HW_CONSTANTS.SERVO_MAX_ANGLE_DEG;
-  let currentDeg = HW_CONSTANTS.SERVO_MAX_ANGLE_DEG;
+  let manualTargetDeg1 = 90;
+  let manualTargetDeg2 = 90;
+  let rawTargetDeg1 = HW_CONSTANTS.SERVO_1_MIN_DEG;
+  let rawTargetDeg2 = HW_CONSTANTS.SERVO_2_MIN_DEG;
+  let currentDeg1 = HW_CONSTANTS.SERVO_1_MIN_DEG;
+  let currentDeg2 = HW_CONSTANTS.SERVO_2_MIN_DEG;
+  let filteredHeight = 0;
   let hasFirstServoReading = false;
+
+  let calibState = {
+    enabled: true,
+    calibrated: false,
+    active: false,
+    step: 'idle',
+    live_angle_deg: 90,
+    s1_min_deg: HW_CONSTANTS.SERVO_1_MIN_DEG,
+    s1_max_deg: HW_CONSTANTS.SERVO_1_MAX_DEG,
+    s2_min_deg: HW_CONSTANTS.SERVO_2_MIN_DEG,
+    s2_max_deg: HW_CONSTANTS.SERVO_2_MAX_DEG,
+    draft_s1_max_deg: HW_CONSTANTS.SERVO_1_MAX_DEG,
+    draft_s1_min_deg: HW_CONSTANTS.SERVO_1_MIN_DEG,
+    draft_s2_max_deg: HW_CONSTANTS.SERVO_2_MAX_DEG,
+    draft_s2_min_deg: HW_CONSTANTS.SERVO_2_MIN_DEG,
+  };
 
   // Estado dos motores (ESP32 MotorController)
   let speedA = 0;
@@ -300,110 +320,147 @@ export function createSimulator({ onTelemetry, onEvent } = {}) {
     const tSec = elapsedMs / 1000;
 
     if (simConfig.scenario === 'wave') {
-      // Oscila suavemente entre ~35 mm e ~260 mm varrendo colunas 0..3.
-      const baseDist = 147.5 + 112.5 * Math.sin(tSec * 1.15);
+      // Oscila ao redor da altura do solo (25 mm), entre ~6 mm e ~44 mm.
+      const baseDist = 25 + 18 * Math.sin(tSec * 1.15);
       const centerCol = 1.5 + 1.5 * Math.sin(tSec * 0.7);
       const centerRow = 1.5 + 0.65 * Math.cos(tSec * 0.9);
 
-      const candidates = [];
       for (let r = 0; r < 4; r++) {
         for (let c = 0; c < 4; c++) {
+          const idx = r * 4 + c;
           const d2 = (r - centerRow) * (r - centerRow) + (c - centerCol) * (c - centerCol);
-          candidates.push({ idx: r * 4 + c, d2 });
+          const gradient = Math.round(d2 * 1.8);
+          const jitter = Math.round(Math.sin(tSec * 5 + idx));
+          zonesMm[idx] = Math.max(0, Math.round(baseDist + gradient + jitter));
+          zonesStatus[idx] = idx % 2 === 0 ? 5 : 9;
         }
       }
-      candidates.sort((a, b) => a.d2 - b.d2);
-
-      // Seleciona 5 zonas ao redor do centro (dentro da faixa de 4..6 zonas válidas).
-      const activeCount = 5;
-      for (let i = 0; i < activeCount; i++) {
-        const cell = candidates[i];
-        const gradient = Math.round(cell.d2 * 12);
-        const jitter = Math.round(Math.sin(tSec * 5 + cell.idx) * 2);
-        zonesMm[cell.idx] = Math.max(15, Math.round(baseDist + gradient + jitter));
-        zonesStatus[cell.idx] = i % 2 === 0 ? 5 : 9;
-      }
+      // Simula 1 ponto de borda ocasionalmente sem retorno (convertido para TOF_MAX_DIST_MM=50).
+      const dropIdx = Math.floor(tSec) % HW_CONSTANTS.TOF_ZONE_COUNT;
+      zonesMm[dropIdx] = null;
+      zonesStatus[dropIdx] = 255;
     } else if (simConfig.scenario === 'manual') {
       const centerR = simConfig.obstacleRow;
       const centerC = simConfig.obstacleCol;
       const centerDist = Math.round(simConfig.obstacleDistMm);
 
-      const centerIdx = centerR * 4 + centerC;
-      zonesMm[centerIdx] = centerDist;
-      zonesStatus[centerIdx] = 5;
-
-      const neighbors = [
-        [centerR - 1, centerC, 12],
-        [centerR + 1, centerC, 16],
-        [centerR, centerC - 1, 19],
-        [centerR, centerC + 1, 24],
-      ];
-
-      for (const [nr, nc, offset] of neighbors) {
-        if (nr >= 0 && nr < 4 && nc >= 0 && nc < 4) {
-          const idx = nr * 4 + nc;
-          zonesMm[idx] = centerDist + offset;
-          zonesStatus[idx] = (nr + nc) % 2 === 0 ? 5 : 9;
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 4; c++) {
+          const idx = r * 4 + c;
+          const d2 = (r - centerR) * (r - centerR) + (c - centerC) * (c - centerC);
+          zonesMm[idx] = Math.max(0, Math.round(centerDist + Math.min(6, d2 * 1.2)));
+          zonesStatus[idx] = (r + c) % 2 === 0 ? 5 : 9;
         }
       }
     } else if (simConfig.scenario === 'noise') {
-      // Apenas 1 zona válida próxima para demonstrar rejeição por TOF_MIN_ACTIVE_ZONES = 2.
+      // 1 pixel ruidoso muito próximo (5 mm) sobre solo plano a 25 mm (rejeitado pela média aparada).
+      for (let i = 0; i < HW_CONSTANTS.TOF_ZONE_COUNT; i++) {
+        zonesMm[i] = HW_CONSTANTS.TOF_GROUND_REF_MM;
+        zonesStatus[i] = 5;
+      }
       const noisyIdx = Math.floor(tSec * 2) % HW_CONSTANTS.TOF_ZONE_COUNT;
-      zonesMm[noisyIdx] = 48;
+      zonesMm[noisyIdx] = 5;
       zonesStatus[noisyIdx] = 5;
     } else if (simConfig.scenario === 'clear') {
-      // Fundo distante (> 220 mm) e maioria das zonas sem detecção -> min_dist_mm = 220.
-      zonesMm[5] = 480;
+      // Depressão / sem retorno abaixo do sensor (> 50 mm ou ausentes) -> 50.0 mm.
+      zonesMm[5] = 75;
       zonesStatus[5] = 5;
-      zonesMm[10] = 620;
+      zonesMm[10] = 90;
       zonesStatus[10] = 9;
     }
 
-    const validDists = [];
+    const zoneDists = [];
+    let validCount = 0;
     for (let i = 0; i < HW_CONSTANTS.TOF_ZONE_COUNT; i++) {
       const d = zonesMm[i];
       if (d !== null && isValidToFStatus(zonesStatus[i])) {
-        validDists.push(
+        validCount++;
+        zoneDists.push(
           clamp(d, HW_CONSTANTS.TOF_MIN_DIST_MM, HW_CONSTANTS.TOF_MAX_DIST_MM)
         );
+      } else {
+        zoneDists.push(HW_CONSTANTS.TOF_MAX_DIST_MM);
       }
     }
 
-    const minDistMm = Number(robustMinDistance(validDists).toFixed(1));
+    const minDistMm = Number(robustMinDistance(zoneDists).toFixed(1));
     lastTof = {
       zones_mm: zonesMm,
       zones_status: zonesStatus,
-      valid_zones: validDists.length,
+      valid_zones: validCount,
       min_dist_mm: minDistMm,
     };
   }
 
   function stepServo() {
-    if (servoMode === 'auto') {
-      const baseAngle = distanceToTargetAngle(lastTof.min_dist_mm);
-      rawTargetDeg =
-        simConfig.servoInvert === HW_CONSTANTS.INVERT_SERVO_DIRECTION
-          ? baseAngle
-          : HW_CONSTANTS.SERVO_ABS_MAX_DEG - baseAngle;
-    } else {
-      rawTargetDeg = manualTargetDeg;
+    if (calibState.active) {
+      if (calibState.step === 's1_max' || calibState.step === 's1_min') {
+        rawTargetDeg1 = calibState.live_angle_deg;
+        currentDeg1 = rawTargetDeg1;
+      } else if (calibState.step === 's2_max' || calibState.step === 's2_min') {
+        rawTargetDeg2 = calibState.live_angle_deg;
+        currentDeg2 = rawTargetDeg2;
+      }
+      return;
     }
 
+    if (servoMode === 'manual') {
+      rawTargetDeg1 = manualTargetDeg1;
+      rawTargetDeg2 = manualTargetDeg2;
+      currentDeg1 = rawTargetDeg1;
+      currentDeg2 = rawTargetDeg2;
+      return;
+    }
+
+    const rawH = distanceToNormalizedHeight(lastTof.min_dist_mm, simConfig.servoInvert);
     if (!hasFirstServoReading) {
-      currentDeg = rawTargetDeg;
+      filteredHeight = rawH;
       hasFirstServoReading = true;
     } else {
-      currentDeg =
-        HW_CONSTANTS.SERVO_SMOOTH_ALPHA * rawTargetDeg +
-        (1 - HW_CONSTANTS.SERVO_SMOOTH_ALPHA) * currentDeg;
+      filteredHeight =
+        HW_CONSTANTS.SERVO_SMOOTH_ALPHA * rawH +
+        (1 - HW_CONSTANTS.SERVO_SMOOTH_ALPHA) * filteredHeight;
     }
+
+    rawTargetDeg1 = computeCalibratedServoAngle(rawH, calibState.s1_min_deg, calibState.s1_max_deg);
+    rawTargetDeg2 = computeCalibratedServoAngle(rawH, calibState.s2_min_deg, calibState.s2_max_deg);
+    currentDeg1 = computeCalibratedServoAngle(filteredHeight, calibState.s1_min_deg, calibState.s1_max_deg);
+    currentDeg2 = computeCalibratedServoAngle(filteredHeight, calibState.s2_min_deg, calibState.s2_max_deg);
+  }
+
+  function buildCalibTelemetry() {
+    const stepMeta = {
+      idle: { idx: 0, servo: 0, height: 'none' },
+      s1_max: { idx: 1, servo: 1, height: 'max' },
+      s1_min: { idx: 2, servo: 1, height: 'min' },
+      s2_max: { idx: 3, servo: 2, height: 'max' },
+      s2_min: { idx: 4, servo: 2, height: 'min' },
+    }[calibState.step] || { idx: 0, servo: 0, height: 'none' };
+
+    return {
+      enabled: calibState.enabled,
+      calibrated: calibState.calibrated,
+      active: calibState.active,
+      step: calibState.step,
+      step_index: stepMeta.idx,
+      active_servo: stepMeta.servo,
+      target_height: stepMeta.height,
+      live_angle_deg: Number(calibState.live_angle_deg.toFixed(1)),
+      s1_min_deg: Number(calibState.s1_min_deg.toFixed(1)),
+      s1_max_deg: Number(calibState.s1_max_deg.toFixed(1)),
+      s2_min_deg: Number(calibState.s2_min_deg.toFixed(1)),
+      s2_max_deg: Number(calibState.s2_max_deg.toFixed(1)),
+      draft_s1_max_deg: Number(calibState.draft_s1_max_deg.toFixed(1)),
+      draft_s1_min_deg: Number(calibState.draft_s1_min_deg.toFixed(1)),
+      draft_s2_max_deg: Number(calibState.draft_s2_max_deg.toFixed(1)),
+      draft_s2_min_deg: Number(calibState.draft_s2_min_deg.toFixed(1)),
+    };
   }
 
   function buildTelemetryFrame(nowMs) {
     const uptimeMs = running ? nowMs - startedAtMs : 0;
-    const pulseUs = angleToPulseUs(currentDeg);
+    const pulseUs = angleToPulseUs(currentDeg1);
     const ticks = pulseUsToTicks(pulseUs);
-    const currentDeg2 = computeServo2Angle(currentDeg, simConfig.servoMirror);
     const pulseUs2 = angleToPulseUs(currentDeg2);
     const ticks2 = pulseUsToTicks(pulseUs2);
     const lockoutMs = computeLockoutMs(speedKmh, simConfig.simulateEncoder);
@@ -430,15 +487,17 @@ export function createSimulator({ onTelemetry, onEvent } = {}) {
         channel: HW_CONSTANTS.SERVO_CHANNEL,
         channel_2: HW_CONSTANTS.SERVO_CHANNEL_2,
         mirror: simConfig.servoMirror,
-        mode: servoMode,
-        raw_target_deg: Number(rawTargetDeg.toFixed(1)),
-        current_deg: Number(currentDeg.toFixed(1)),
+        mode: calibState.active ? 'manual' : servoMode,
+        raw_target_deg: Number(rawTargetDeg1.toFixed(1)),
+        current_deg: Number(currentDeg1.toFixed(1)),
         pulse_us: pulseUs,
         ticks,
+        raw_target_deg_2: Number(rawTargetDeg2.toFixed(1)),
         current_deg_2: Number(currentDeg2.toFixed(1)),
         pulse_us_2: pulseUs2,
         ticks_2: ticks2,
         lockout_ms: lockoutMs,
+        calibration: buildCalibTelemetry(),
       },
       motors: {
         enabled: true,
@@ -534,7 +593,7 @@ export function createSimulator({ onTelemetry, onEvent } = {}) {
         simConfig.scenario = patch.scenario;
       }
       if (patch.obstacleDistMm !== undefined) {
-        simConfig.obstacleDistMm = clamp(Number(patch.obstacleDistMm), 20, 600);
+        simConfig.obstacleDistMm = clamp(Number(patch.obstacleDistMm), 0, 100);
       }
       if (patch.obstacleCol !== undefined) {
         simConfig.obstacleCol = clamp(Math.round(Number(patch.obstacleCol)), 0, 3);
@@ -564,8 +623,15 @@ export function createSimulator({ onTelemetry, onEvent } = {}) {
         servoMode = cfg.servo.mode;
       }
       if (cfg.servo && cfg.servo.angle_deg !== undefined) {
-        manualTargetDeg = clamp(
+        manualTargetDeg1 = clamp(
           Number(cfg.servo.angle_deg),
+          HW_CONSTANTS.SERVO_ABS_MIN_DEG,
+          HW_CONSTANTS.SERVO_ABS_MAX_DEG
+        );
+      }
+      if (cfg.servo && cfg.servo.angle_deg_2 !== undefined) {
+        manualTargetDeg2 = clamp(
+          Number(cfg.servo.angle_deg_2),
           HW_CONSTANTS.SERVO_ABS_MIN_DEG,
           HW_CONSTANTS.SERVO_ABS_MAX_DEG
         );
@@ -575,6 +641,25 @@ export function createSimulator({ onTelemetry, onEvent } = {}) {
       }
       if (cfg.servo && typeof cfg.servo.mirror === 'boolean') {
         simConfig.servoMirror = cfg.servo.mirror;
+      }
+      if (cfg.servo) {
+        const clampCal = (v, fb) =>
+          v !== undefined
+            ? clamp(Number(v), HW_CONSTANTS.SERVO_ABS_MIN_DEG, HW_CONSTANTS.SERVO_ABS_MAX_DEG)
+            : fb;
+        calibState.s1_min_deg = clampCal(cfg.servo.s1_min_deg, calibState.s1_min_deg);
+        calibState.s1_max_deg = clampCal(cfg.servo.s1_max_deg, calibState.s1_max_deg);
+        calibState.s2_min_deg = clampCal(cfg.servo.s2_min_deg, calibState.s2_min_deg);
+        calibState.s2_max_deg = clampCal(cfg.servo.s2_max_deg, calibState.s2_max_deg);
+        if (typeof cfg.servo.calibrated === 'boolean') {
+          calibState.calibrated = cfg.servo.calibrated;
+        }
+        if (!calibState.active) {
+          calibState.draft_s1_max_deg = calibState.s1_max_deg;
+          calibState.draft_s1_min_deg = calibState.s1_min_deg;
+          calibState.draft_s2_max_deg = calibState.s2_max_deg;
+          calibState.draft_s2_min_deg = calibState.s2_min_deg;
+        }
       }
     },
 
@@ -627,15 +712,98 @@ export function createSimulator({ onTelemetry, onEvent } = {}) {
           }
           if (cmd.mode === 'manual') {
             servoMode = 'manual';
-            manualTargetDeg = clamp(
-              Number(cmd.angle_deg ?? currentDeg),
-              HW_CONSTANTS.SERVO_ABS_MIN_DEG,
-              HW_CONSTANTS.SERVO_ABS_MAX_DEG
-            );
+            if (cmd.angle_deg !== undefined && Number.isFinite(Number(cmd.angle_deg))) {
+              manualTargetDeg1 = clamp(
+                Number(cmd.angle_deg),
+                HW_CONSTANTS.SERVO_ABS_MIN_DEG,
+                HW_CONSTANTS.SERVO_ABS_MAX_DEG
+              );
+            }
+            if (cmd.angle_deg_2 !== undefined && Number.isFinite(Number(cmd.angle_deg_2))) {
+              manualTargetDeg2 = clamp(
+                Number(cmd.angle_deg_2),
+                HW_CONSTANTS.SERVO_ABS_MIN_DEG,
+                HW_CONSTANTS.SERVO_ABS_MAX_DEG
+              );
+            }
           } else if (cmd.mode === 'auto') {
             servoMode = 'auto';
           }
           break;
+
+        case 'servo_calibration': {
+          if (!calibState.enabled) break;
+          if (cmd.action === 'start') {
+            calibState.active = true;
+            calibState.step = 's1_max';
+            calibState.draft_s1_max_deg = currentDeg1;
+            calibState.draft_s1_min_deg = calibState.s1_min_deg;
+            calibState.draft_s2_max_deg = currentDeg2;
+            calibState.draft_s2_min_deg = calibState.s2_min_deg;
+            calibState.live_angle_deg = currentDeg1;
+            emitEvent('info', 'SERVO', 'Calibracao guiada iniciada: ajuste Servo 1 na altura maxima.');
+          } else if (cmd.action === 'set' && calibState.active) {
+            const ang = clamp(
+              Number(cmd.angle_deg ?? calibState.live_angle_deg),
+              HW_CONSTANTS.SERVO_ABS_MIN_DEG,
+              HW_CONSTANTS.SERVO_ABS_MAX_DEG
+            );
+            calibState.live_angle_deg = ang;
+            if (calibState.step === 's1_max') calibState.draft_s1_max_deg = ang;
+            else if (calibState.step === 's1_min') calibState.draft_s1_min_deg = ang;
+            else if (calibState.step === 's2_max') calibState.draft_s2_max_deg = ang;
+            else if (calibState.step === 's2_min') calibState.draft_s2_min_deg = ang;
+          } else if (cmd.action === 'confirm' && calibState.active) {
+            if (calibState.step === 's1_max') {
+              calibState.draft_s1_max_deg = calibState.live_angle_deg;
+              calibState.step = 's1_min';
+              calibState.live_angle_deg = calibState.draft_s1_min_deg;
+              emitEvent('info', 'SERVO', 'Etapa 1/4 salva; ajuste Servo 1 na altura minima.');
+            } else if (calibState.step === 's1_min') {
+              calibState.draft_s1_min_deg = calibState.live_angle_deg;
+              calibState.step = 's2_max';
+              calibState.live_angle_deg = calibState.draft_s2_max_deg;
+              emitEvent('info', 'SERVO', 'Etapa 2/4 salva; ajuste Servo 2 na altura maxima.');
+            } else if (calibState.step === 's2_max') {
+              calibState.draft_s2_max_deg = calibState.live_angle_deg;
+              calibState.step = 's2_min';
+              calibState.live_angle_deg = calibState.draft_s2_min_deg;
+              emitEvent('info', 'SERVO', 'Etapa 3/4 salva; ajuste Servo 2 na altura minima.');
+            } else if (calibState.step === 's2_min') {
+              calibState.draft_s2_min_deg = calibState.live_angle_deg;
+              calibState.s1_max_deg = calibState.draft_s1_max_deg;
+              calibState.s1_min_deg = calibState.draft_s1_min_deg;
+              calibState.s2_max_deg = calibState.draft_s2_max_deg;
+              calibState.s2_min_deg = calibState.draft_s2_min_deg;
+              calibState.calibrated = true;
+              calibState.active = false;
+              calibState.step = 'idle';
+              emitEvent(
+                'info',
+                'SERVO',
+                `Calibracao concluida! S1=[${calibState.s1_min_deg.toFixed(1)}..${calibState.s1_max_deg.toFixed(1)}] S2=[${calibState.s2_min_deg.toFixed(1)}..${calibState.s2_max_deg.toFixed(1)}]`
+              );
+            }
+          } else if (cmd.action === 'cancel') {
+            calibState.active = false;
+            calibState.step = 'idle';
+            emitEvent('warn', 'SERVO', 'Calibracao guiada cancelada.');
+          } else if (cmd.action === 'reset') {
+            calibState.active = false;
+            calibState.step = 'idle';
+            calibState.s1_min_deg = HW_CONSTANTS.SERVO_1_MIN_DEG;
+            calibState.s1_max_deg = HW_CONSTANTS.SERVO_1_MAX_DEG;
+            calibState.s2_min_deg = HW_CONSTANTS.SERVO_2_MIN_DEG;
+            calibState.s2_max_deg = HW_CONSTANTS.SERVO_2_MAX_DEG;
+            calibState.draft_s1_max_deg = calibState.s1_max_deg;
+            calibState.draft_s1_min_deg = calibState.s1_min_deg;
+            calibState.draft_s2_max_deg = calibState.s2_max_deg;
+            calibState.draft_s2_min_deg = calibState.s2_min_deg;
+            calibState.calibrated = false;
+            emitEvent('info', 'SERVO', 'Calibracao restaurada para o padrao.');
+          }
+          break;
+        }
 
         case 'ping':
           break;

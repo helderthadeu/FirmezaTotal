@@ -14,6 +14,7 @@ import {
   HW_CONSTANTS,
   buildDefaultSpeedCmd,
   buildRoutineCmd,
+  buildServoCalibCmd,
   buildServoCmd,
   clamp,
 } from './protocol.js';
@@ -69,7 +70,19 @@ function initApp() {
     toggleServoMirror: document.getElementById('toggle-servo-mirror'),
     sliderServoAngle: document.getElementById('slider-servo-angle'),
     valServoManualInput: document.getElementById('val-servo-manual-input'),
+    sliderServo2Angle: document.getElementById('slider-servo2-angle'),
+    valServo2ManualInput: document.getElementById('val-servo2-manual-input'),
     servoPresetBtns: Array.from(document.querySelectorAll('[data-servo-preset]')),
+
+    // Calibração guiada dos servos
+    btnOpenCalib: document.getElementById('btn-open-calib'),
+    calibModal: document.getElementById('calib-modal'),
+    calibSlider: document.getElementById('calib-slider'),
+    calibInput: document.getElementById('calib-input'),
+    calibDeltaBtns: Array.from(document.querySelectorAll('[data-calib-delta]')),
+    btnCalibConfirm: document.getElementById('btn-calib-confirm'),
+    btnCalibCancel: document.getElementById('btn-calib-cancel'),
+    btnCalibReset: document.getElementById('btn-calib-reset'),
 
     // Logs
     selectLogFilter: document.getElementById('select-log-filter'),
@@ -112,13 +125,24 @@ function initApp() {
   let currentDriveCmd = { a: 0, b: 0 };
 
   // Renderização coalescida por frame para manter 60fps suaves na UI
+  let calibSeenActive = false;
   let renderScheduled = false;
   function scheduleRender() {
     if (renderScheduled) return;
     renderScheduled = true;
     window.requestAnimationFrame(() => {
       renderScheduled = false;
-      widgets.render(store.getState());
+      const state = store.getState();
+      const calActive = Boolean(state?.telemetry?.servo?.calibration?.active);
+      if (el.calibModal && !el.calibModal.hidden) {
+        if (calActive) {
+          calibSeenActive = true;
+        } else if (calibSeenActive) {
+          calibSeenActive = false;
+          el.calibModal.hidden = true;
+        }
+      }
+      widgets.render(state);
     });
   }
 
@@ -383,6 +407,10 @@ function initApp() {
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (el.calibModal && !el.calibModal.hidden) {
+        closeCalibModal(true);
+        return;
+      }
       if (el.configModal && !el.configModal.hidden) {
         closeConfigModal();
         return;
@@ -394,7 +422,11 @@ function initApp() {
     }
 
     if (isTypingTarget(e.target)) return;
-    if ((el.connModal && !el.connModal.hidden) || (el.configModal && !el.configModal.hidden)) {
+    if (
+      (el.connModal && !el.connModal.hidden) ||
+      (el.configModal && !el.configModal.hidden) ||
+      (el.calibModal && !el.calibModal.hidden)
+    ) {
       return;
     }
 
@@ -510,33 +542,49 @@ function initApp() {
   }
 
   // ------------------------------------------------------------------
-  // Controles do Servo (Automático ToF vs Manual + Presets)
+  // Controles dos Servos (Automático ToF vs Manual Independente + Calibração)
   // ------------------------------------------------------------------
   function getManualServoAngle() {
     const raw = el.sliderServoAngle ? Number(el.sliderServoAngle.value) : 90;
     return clamp(Math.round(Number.isFinite(raw) ? raw : 90), 0, 180);
   }
 
-  function syncManualServoDisplay(deg) {
-    if (el.sliderServoAngle) {
-      el.sliderServoAngle.value = String(deg);
+  function getManualServo2Angle() {
+    const raw = el.sliderServo2Angle ? Number(el.sliderServo2Angle.value) : 90;
+    return clamp(Math.round(Number.isFinite(raw) ? raw : 90), 0, 180);
+  }
+
+  function syncManualServoDisplay(deg1, deg2) {
+    if (deg1 !== undefined && deg1 !== null) {
+      if (el.sliderServoAngle) {
+        el.sliderServoAngle.value = String(deg1);
+      }
+      if (el.valServoManualInput) {
+        el.valServoManualInput.textContent = `${deg1}°`;
+      }
     }
-    if (el.valServoManualInput) {
-      el.valServoManualInput.textContent = `${deg}°`;
+    if (deg2 !== undefined && deg2 !== null) {
+      if (el.sliderServo2Angle) {
+        el.sliderServo2Angle.value = String(deg2);
+      }
+      if (el.valServo2ManualInput) {
+        el.valServo2ManualInput.textContent = `${deg2}°`;
+      }
     }
   }
 
   if (el.btnServoAuto) {
     el.btnServoAuto.addEventListener('click', () => {
-      transport.sendCommand(buildServoCmd('auto', getManualServoAngle()));
+      transport.sendCommand(buildServoCmd('auto', getManualServoAngle(), undefined, getManualServo2Angle()));
     });
   }
 
   if (el.btnServoManual) {
     el.btnServoManual.addEventListener('click', () => {
-      const deg = getManualServoAngle();
-      syncManualServoDisplay(deg);
-      transport.sendCommand(buildServoCmd('manual', deg));
+      const deg1 = getManualServoAngle();
+      const deg2 = getManualServo2Angle();
+      syncManualServoDisplay(deg1, deg2);
+      transport.sendCommand(buildServoCmd('manual', deg1, undefined, deg2));
     });
   }
 
@@ -545,7 +593,7 @@ function initApp() {
       const mirror = Boolean(el.toggleServoMirror.checked);
       const currentMode =
         store.getState().telemetry?.servo?.mode === 'manual' ? 'manual' : 'auto';
-      const deg =
+      const deg1 =
         currentMode === 'manual'
           ? getManualServoAngle()
           : clamp(
@@ -553,7 +601,7 @@ function initApp() {
               0,
               180
             );
-      transport.sendCommand(buildServoCmd(currentMode, deg, mirror));
+      transport.sendCommand(buildServoCmd(currentMode, deg1, mirror));
       store.addLog(
         'info',
         'UI',
@@ -566,18 +614,116 @@ function initApp() {
 
   if (el.sliderServoAngle) {
     el.sliderServoAngle.addEventListener('input', () => {
-      const deg = getManualServoAngle();
-      syncManualServoDisplay(deg);
-      transport.sendCommand(buildServoCmd('manual', deg));
+      const deg1 = getManualServoAngle();
+      const deg2 = getManualServo2Angle();
+      syncManualServoDisplay(deg1, deg2);
+      transport.sendCommand(buildServoCmd('manual', deg1, undefined, deg2));
+    });
+  }
+
+  if (el.sliderServo2Angle) {
+    el.sliderServo2Angle.addEventListener('input', () => {
+      const deg1 = getManualServoAngle();
+      const deg2 = getManualServo2Angle();
+      syncManualServoDisplay(deg1, deg2);
+      transport.sendCommand(buildServoCmd('manual', deg1, undefined, deg2));
     });
   }
 
   for (const presetBtn of el.servoPresetBtns) {
     presetBtn.addEventListener('click', () => {
-      const deg = clamp(Number(presetBtn.dataset.servoPreset), 0, 180);
-      if (!Number.isFinite(deg)) return;
-      syncManualServoDisplay(deg);
-      transport.sendCommand(buildServoCmd('manual', deg));
+      const deg1 = clamp(Number(presetBtn.dataset.servoPreset), 0, 180);
+      if (!Number.isFinite(deg1)) return;
+      const mirror = el.toggleServoMirror ? Boolean(el.toggleServoMirror.checked) : true;
+      const deg2 = mirror ? 180 - deg1 : deg1;
+      syncManualServoDisplay(deg1, deg2);
+      transport.sendCommand(buildServoCmd('manual', deg1, undefined, deg2));
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Modal de Calibração Guiada dos Servos
+  // ------------------------------------------------------------------
+  function getCalibLiveAngle() {
+    const raw = el.calibInput ? Number(el.calibInput.value) : Number(el.calibSlider?.value ?? 90);
+    return clamp(Math.round((Number.isFinite(raw) ? raw : 90) * 10) / 10, 0, 180);
+  }
+
+  function applyCalibLiveAngle(deg) {
+    const clamped = clamp(Math.round(Number(deg) * 10) / 10, 0, 180);
+    if (el.calibSlider) el.calibSlider.value = String(clamped);
+    if (el.calibInput) el.calibInput.value = String(clamped);
+    transport.sendCommand(buildServoCalibCmd('set', clamped));
+  }
+
+  function openCalibModal() {
+    if (!el.calibModal) return;
+    const cal = store.getState().telemetry?.servo?.calibration;
+    if (cal && cal.enabled === false) {
+      store.addLog('warn', 'SERVO', 'Serviço de calibração desativado no firmware (ENABLE_SERVO_CALIBRATION=0).');
+      return;
+    }
+    calibSeenActive = false;
+    el.calibModal.hidden = false;
+    if (!cal?.active) {
+      transport.sendCommand(buildServoCalibCmd('start'));
+    } else {
+      calibSeenActive = true;
+    }
+    widgets.render(store.getState());
+  }
+
+  function closeCalibModal(sendCancel = false) {
+    if (!el.calibModal) return;
+    if (sendCancel && store.getState().telemetry?.servo?.calibration?.active) {
+      transport.sendCommand(buildServoCalibCmd('cancel'));
+    }
+    calibSeenActive = false;
+    el.calibModal.hidden = true;
+  }
+
+  if (el.btnOpenCalib) {
+    el.btnOpenCalib.addEventListener('click', openCalibModal);
+  }
+  if (el.btnCalibCancel) {
+    el.btnCalibCancel.addEventListener('click', () => closeCalibModal(true));
+  }
+  if (el.calibModal) {
+    el.calibModal.addEventListener('click', (e) => {
+      if (e.target === el.calibModal) closeCalibModal(true);
+    });
+  }
+  if (el.calibSlider) {
+    el.calibSlider.addEventListener('input', () => {
+      applyCalibLiveAngle(el.calibSlider.value);
+    });
+  }
+  if (el.calibInput) {
+    el.calibInput.addEventListener('input', () => {
+      const val = Number(el.calibInput.value);
+      if (!Number.isFinite(val)) return;
+      const clamped = clamp(Math.round(val * 10) / 10, 0, 180);
+      if (el.calibSlider) el.calibSlider.value = String(clamped);
+      transport.sendCommand(buildServoCalibCmd('set', clamped));
+    });
+  }
+  for (const deltaBtn of el.calibDeltaBtns) {
+    deltaBtn.addEventListener('click', () => {
+      const delta = Number(deltaBtn.dataset.calibDelta);
+      if (!Number.isFinite(delta)) return;
+      applyCalibLiveAngle(getCalibLiveAngle() + delta);
+    });
+  }
+  if (el.btnCalibConfirm) {
+    el.btnCalibConfirm.addEventListener('click', () => {
+      transport.sendCommand(buildServoCalibCmd('confirm'));
+    });
+  }
+  if (el.btnCalibReset) {
+    el.btnCalibReset.addEventListener('click', () => {
+      transport.sendCommand(buildServoCalibCmd('reset'));
+      calibSeenActive = false;
+      if (el.calibModal) el.calibModal.hidden = true;
     });
   }
 
@@ -614,7 +760,7 @@ function initApp() {
   const onSimSliderChange = () => {
     const patch = {
       scenario: 'manual',
-      obstacleDistMm: el.simDist ? Number(el.simDist.value) : 110,
+      obstacleDistMm: el.simDist ? Number(el.simDist.value) : HW_CONSTANTS.TOF_GROUND_REF_MM,
       obstacleCol: el.simCol ? Number(el.simCol.value) : 1,
       obstacleRow: el.simRow ? Number(el.simRow.value) : 1,
     };
@@ -972,7 +1118,7 @@ function initApp() {
   // Boot inicial
   // ------------------------------------------------------------------
   syncSimReadouts();
-  syncManualServoDisplay(90);
+  syncManualServoDisplay(90, 90);
   widgets.resize();
   widgets.render(store.getState());
 
@@ -981,8 +1127,11 @@ function initApp() {
       const localRes = await getSystemConfig({ mode: 'simulator', simulator, store });
       simulator.applySystemConfig(localRes.config);
       syncDefaultSpeedUi(localRes.config?.motors?.default_speed ?? HW_CONSTANTS.MOTOR_DEFAULT_SPEED);
-      if (localRes.config?.servo?.angle_deg !== undefined) {
-        syncManualServoDisplay(Math.round(localRes.config.servo.angle_deg));
+      if (localRes.config?.servo?.angle_deg !== undefined || localRes.config?.servo?.angle_deg_2 !== undefined) {
+        syncManualServoDisplay(
+          localRes.config?.servo?.angle_deg !== undefined ? Math.round(localRes.config.servo.angle_deg) : 90,
+          localRes.config?.servo?.angle_deg_2 !== undefined ? Math.round(localRes.config.servo.angle_deg_2) : 90
+        );
       }
     } catch {
       // Mantém defaults caso localStorage esteja indisponível

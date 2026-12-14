@@ -83,9 +83,19 @@ void sendJsonError(AsyncWebServerRequest *request, int statusCode, const char *m
     sendJsonResponse(request, statusCode, doc);
 }
 
+void sendJsonReply(AsyncWebSocketClient *client, const String &payload) {
+    if (client != nullptr) {
+        if (client->canSend()) {
+            client->text(payload);
+        }
+    } else {
+        bridgeSerialWriteLine(payload.c_str());
+    }
+}
+
 void sendWsAck(AsyncWebSocketClient *client, uint32_t seq, bool ok, const char *cmd,
                const char *errorMsg = nullptr) {
-    if (client == nullptr || !client->canSend()) {
+    if (client != nullptr && !client->canSend()) {
         return;
     }
     JsonDocument doc;
@@ -98,7 +108,35 @@ void sendWsAck(AsyncWebSocketClient *client, uint32_t seq, bool ok, const char *
     }
     String payload;
     serializeJson(doc, payload);
-    client->text(payload);
+    sendJsonReply(client, payload);
+}
+
+bool parseAngleValue(JsonVariantConst val, float &outDeg) {
+    if (!val.is<float>() && !val.is<int>()) {
+        return false;
+    }
+    const float deg = val.as<float>();
+    if (!std::isfinite(deg) || deg < 0.0f || deg > 180.0f) {
+        return false;
+    }
+    outDeg = deg;
+    return true;
+}
+
+bool parseOptionalConfigAngle(JsonObjectConst obj, const char *key, AsyncWebServerRequest *request,
+                              float &outDeg, bool &outProvided) {
+    outProvided = false;
+    if (obj[key].isNull()) {
+        return true;
+    }
+    if (!parseAngleValue(obj[key], outDeg)) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "servo.%s deve ser numerico entre 0 e 180 graus.", key);
+        sendJsonError(request, 400, msg);
+        return false;
+    }
+    outProvided = true;
+    return true;
 }
 
 void populateTelemetryJson(JsonObject root, const TelemetrySnapshot &snap) {
@@ -144,10 +182,39 @@ void populateTelemetryJson(JsonObject root, const TelemetrySnapshot &snap) {
     servo["current_deg"] = round1(snap.servo_current_deg, 90.0f);
     servo["pulse_us"] = snap.servo_pulse_us;
     servo["ticks"] = snap.servo_ticks;
+    servo["raw_target_deg_2"] = round1(snap.servo2_raw_target_deg, 90.0f);
     servo["current_deg_2"] = round1(snap.servo2_current_deg, 90.0f);
     servo["pulse_us_2"] = snap.servo2_pulse_us;
     servo["ticks_2"] = snap.servo2_ticks;
     servo["lockout_ms"] = snap.servo_lockout_ms;
+
+    const ServoCalibrationState cal = bridgeGetServoCalibState();
+    const uint8_t activeServo =
+        (cal.step == ServoCalibStep::S1_MAX || cal.step == ServoCalibStep::S1_MIN)
+            ? 1
+            : ((cal.step == ServoCalibStep::S2_MAX || cal.step == ServoCalibStep::S2_MIN) ? 2 : 0);
+    const char *targetHeight =
+        (cal.step == ServoCalibStep::S1_MAX || cal.step == ServoCalibStep::S2_MAX)
+            ? "max"
+            : ((cal.step == ServoCalibStep::S1_MIN || cal.step == ServoCalibStep::S2_MIN) ? "min" : "none");
+
+    JsonObject calib = servo["calibration"].to<JsonObject>();
+    calib["enabled"] = cal.enabled;
+    calib["calibrated"] = cal.calibrated;
+    calib["active"] = cal.active;
+    calib["step"] = bridgeCalibStepToStr(cal.step);
+    calib["step_index"] = static_cast<uint8_t>(cal.step);
+    calib["active_servo"] = activeServo;
+    calib["target_height"] = targetHeight;
+    calib["live_angle_deg"] = round1(cal.live_angle_deg, 90.0f);
+    calib["s1_min_deg"] = round1(cal.s1_min_deg, 180.0f);
+    calib["s1_max_deg"] = round1(cal.s1_max_deg, 70.0f);
+    calib["s2_min_deg"] = round1(cal.s2_min_deg, 90.0f);
+    calib["s2_max_deg"] = round1(cal.s2_max_deg, 130.0f);
+    calib["draft_s1_max_deg"] = round1(cal.draft_s1_max_deg, 70.0f);
+    calib["draft_s1_min_deg"] = round1(cal.draft_s1_min_deg, 180.0f);
+    calib["draft_s2_max_deg"] = round1(cal.draft_s2_max_deg, 130.0f);
+    calib["draft_s2_min_deg"] = round1(cal.draft_s2_min_deg, 90.0f);
 
     JsonObject motors = root["motors"].to<JsonObject>();
     motors["enabled"] = snap.motors_enabled;
@@ -187,8 +254,15 @@ void populateConfigJson(JsonObject root, const SystemConfig &cfg) {
     JsonObject servo = root["servo"].to<JsonObject>();
     servo["mode"] = cfg.servo_manual_mode ? "manual" : "auto";
     servo["angle_deg"] = round1(cfg.servo_manual_angle_deg, 90.0f);
+    servo["angle_deg_2"] = round1(cfg.servo2_manual_angle_deg, 90.0f);
     servo["invert"] = cfg.servo_invert;
     servo["mirror"] = cfg.servo_mirror;
+    servo["s1_min_deg"] = round1(cfg.servo1_min_deg, 180.0f);
+    servo["s1_max_deg"] = round1(cfg.servo1_max_deg, 70.0f);
+    servo["s2_min_deg"] = round1(cfg.servo2_min_deg, 90.0f);
+    servo["s2_max_deg"] = round1(cfg.servo2_max_deg, 130.0f);
+    servo["calibrated"] = cfg.servo_calibrated;
+    servo["calibration_enabled"] = bridgeIsServoCalibEnabled();
 }
 
 void applyWifiConfig(const SystemConfig &cfg) {
@@ -453,18 +527,32 @@ void onConfigPostRequest(AsyncWebServerRequest *request) {
             }
         }
 
-        if (!servo["angle_deg"].isNull()) {
-            if (!servo["angle_deg"].is<float>() && !servo["angle_deg"].is<int>()) {
-                sendJsonError(request, 400, "servo.angle_deg deve ser numerico (0..180).");
-                return;
-            }
-            const float angleDeg = servo["angle_deg"].as<float>();
-            if (!std::isfinite(angleDeg) || angleDeg < 0.0f || angleDeg > 180.0f) {
-                sendJsonError(request, 400, "servo.angle_deg deve estar entre 0 e 180 graus.");
-                return;
-            }
-            nextCfg.servo_manual_angle_deg = angleDeg;
+        float parsedVal = 0.0f;
+        bool provided = false;
+
+        if (!parseOptionalConfigAngle(servo, "angle_deg", request, parsedVal, provided)) return;
+        if (provided) {
+            nextCfg.servo_manual_angle_deg = parsedVal;
             servoConfigChanged = true;
+        }
+
+        if (!parseOptionalConfigAngle(servo, "angle_deg_2", request, parsedVal, provided)) return;
+        if (provided) {
+            nextCfg.servo2_manual_angle_deg = parsedVal;
+            servoConfigChanged = true;
+        }
+
+        bool endpointsUpdated = false;
+        if (!parseOptionalConfigAngle(servo, "s1_min_deg", request, parsedVal, provided)) return;
+        if (provided) { nextCfg.servo1_min_deg = parsedVal; endpointsUpdated = true; }
+        if (!parseOptionalConfigAngle(servo, "s1_max_deg", request, parsedVal, provided)) return;
+        if (provided) { nextCfg.servo1_max_deg = parsedVal; endpointsUpdated = true; }
+        if (!parseOptionalConfigAngle(servo, "s2_min_deg", request, parsedVal, provided)) return;
+        if (provided) { nextCfg.servo2_min_deg = parsedVal; endpointsUpdated = true; }
+        if (!parseOptionalConfigAngle(servo, "s2_max_deg", request, parsedVal, provided)) return;
+        if (provided) { nextCfg.servo2_max_deg = parsedVal; endpointsUpdated = true; }
+        if (endpointsUpdated) {
+            nextCfg.servo_calibrated = true;
         }
 
         if (!servo["invert"].isNull()) {
@@ -499,7 +587,10 @@ void onConfigPostRequest(AsyncWebServerRequest *request) {
     }
 
     if (servoConfigChanged) {
-        bridgeSetServoMode(nextCfg.servo_manual_mode, nextCfg.servo_manual_angle_deg);
+        bridgeSetServoManualAngles(nextCfg.servo_manual_mode,
+                                   nextCfg.servo_manual_angle_deg,
+                                   nextCfg.servo2_manual_angle_deg,
+                                   true, true);
     }
 
     if (wifiChanged) {
@@ -556,9 +647,13 @@ void releaseFragSlot(uint32_t clientId) {
     }
 }
 
-void handleWsJsonMessage(AsyncWebSocketClient *client, const char *payload, size_t len) {
-    if (client == nullptr || payload == nullptr || len == 0) {
+void handleJsonCommand(AsyncWebSocketClient *client, MotorCmdSource source,
+                       const char *payload, size_t len) {
+    if (payload == nullptr || len == 0) {
         return;
+    }
+    if (client == nullptr) {
+        bridgeTouchSerialStream();
     }
 
     JsonDocument doc;
@@ -576,8 +671,23 @@ void handleWsJsonMessage(AsyncWebSocketClient *client, const char *payload, size
 
     const uint32_t seq = doc["seq"].is<uint32_t>() ? doc["seq"].as<uint32_t>() : 0;
 
+    if (strcmp(type, "serial_stream") == 0) {
+        if (!doc["enabled"].is<bool>()) {
+            sendWsAck(client, seq, false, "serial_stream", "Parametro 'enabled' deve ser booleano.");
+            return;
+        }
+        const bool enabled = doc["enabled"].as<bool>();
+        bridgeSetSerialStreamEnabled(enabled);
+        sendWsAck(client, seq, true, "serial_stream");
+        return;
+    }
+
     if (strcmp(type, "ping") == 0) {
-        bridgeRecordWsHeartbeat();
+        if (source == MotorCmdSource::WS_SRC) {
+            bridgeRecordWsHeartbeat();
+        } else if (client == nullptr) {
+            bridgeSetSerialStreamEnabled(true);
+        }
         const uint64_t clientTs = doc["client_ts"].is<uint64_t>()
                                       ? doc["client_ts"].as<uint64_t>()
                                       : static_cast<uint64_t>(doc["client_ts"].as<double>());
@@ -587,14 +697,14 @@ void handleWsJsonMessage(AsyncWebSocketClient *client, const char *payload, size
         pong["server_ts"] = millis();
         String out;
         serializeJson(pong, out);
-        if (client->canSend()) {
-            client->text(out);
-        }
+        sendJsonReply(client, out);
         return;
     }
 
     if (strcmp(type, "drive") == 0) {
-        bridgeRecordWsHeartbeat();
+        if (source == MotorCmdSource::WS_SRC) {
+            bridgeRecordWsHeartbeat();
+        }
         if ((!doc["motor_a"].is<int>() && !doc["motor_a"].is<float>()) ||
             (!doc["motor_b"].is<int>() && !doc["motor_b"].is<float>())) {
             sendWsAck(client, seq, false, "drive", "Parametros motor_a e motor_b invalidos.");
@@ -610,7 +720,7 @@ void handleWsJsonMessage(AsyncWebSocketClient *client, const char *payload, size
 
         MotorCmd cmd{};
         cmd.type = MotorCmdType::CMD_DRIVE;
-        cmd.source = MotorCmdSource::WS_SRC;
+        cmd.source = source;
         cmd.motor_a = static_cast<int16_t>(a);
         cmd.motor_b = static_cast<int16_t>(b);
         cmd.seq = seq;
@@ -622,13 +732,15 @@ void handleWsJsonMessage(AsyncWebSocketClient *client, const char *payload, size
     }
 
     if (strcmp(type, "estop") == 0) {
-        bridgeTriggerEstop(MotorCmdSource::WS_SRC);
+        bridgeTriggerEstop(source);
         sendWsAck(client, seq, true, "estop");
         return;
     }
 
     if (strcmp(type, "set_default_speed") == 0) {
-        bridgeRecordWsHeartbeat();
+        if (source == MotorCmdSource::WS_SRC) {
+            bridgeRecordWsHeartbeat();
+        }
         if (!doc["speed"].is<int>() && !doc["speed"].is<float>()) {
             sendWsAck(client, seq, false, "set_default_speed", "Parametro 'speed' invalido.");
             return;
@@ -639,7 +751,7 @@ void handleWsJsonMessage(AsyncWebSocketClient *client, const char *payload, size
 
         MotorCmd cmd{};
         cmd.type = MotorCmdType::CMD_SET_DEFAULT_SPEED;
-        cmd.source = MotorCmdSource::WS_SRC;
+        cmd.source = source;
         cmd.speed = static_cast<int16_t>(spd);
         cmd.seq = seq;
 
@@ -656,7 +768,9 @@ void handleWsJsonMessage(AsyncWebSocketClient *client, const char *payload, size
     }
 
     if (strcmp(type, "routine") == 0) {
-        bridgeRecordWsHeartbeat();
+        if (source == MotorCmdSource::WS_SRC) {
+            bridgeRecordWsHeartbeat();
+        }
         const char *nameStr = doc["name"].as<const char *>();
         if (nameStr == nullptr) {
             sendWsAck(client, seq, false, "routine", "Parametro 'name' obrigatorio.");
@@ -688,7 +802,7 @@ void handleWsJsonMessage(AsyncWebSocketClient *client, const char *payload, size
 
         MotorCmd cmd{};
         cmd.type = MotorCmdType::CMD_ROUTINE;
-        cmd.source = MotorCmdSource::WS_SRC;
+        cmd.source = source;
         cmd.speed = static_cast<int16_t>(spd);
         cmd.routine = r;
         cmd.seq = seq;
@@ -700,7 +814,9 @@ void handleWsJsonMessage(AsyncWebSocketClient *client, const char *payload, size
     }
 
     if (strcmp(type, "servo") == 0) {
-        bridgeRecordWsHeartbeat();
+        if (source == MotorCmdSource::WS_SRC) {
+            bridgeRecordWsHeartbeat();
+        }
         bool hasMirror = false;
         bool mirrorVal = bridgeIsServoMirror();
         if (!doc["mirror"].isNull()) {
@@ -726,26 +842,115 @@ void handleWsJsonMessage(AsyncWebSocketClient *client, const char *payload, size
         }
 
         const bool manualMode = (strcmp(modeStr, "manual") == 0);
-        float angleDeg = bridgeGetConfig().servo_manual_angle_deg;
+        const SystemConfig cfg = bridgeGetConfig();
+        float angle1Deg = cfg.servo_manual_angle_deg;
+        float angle2Deg = cfg.servo2_manual_angle_deg;
+        bool hasAngle1 = false;
+        bool hasAngle2 = false;
+
         if (!doc["angle_deg"].isNull()) {
-            if (!doc["angle_deg"].is<float>() && !doc["angle_deg"].is<int>()) {
-                sendWsAck(client, seq, false, "servo", "Parametro 'angle_deg' invalido.");
+            if (!parseAngleValue(doc["angle_deg"], angle1Deg)) {
+                sendWsAck(client, seq, false, "servo", "Parametro 'angle_deg' deve estar entre 0 e 180.");
                 return;
             }
-            angleDeg = doc["angle_deg"].as<float>();
-            if (!std::isfinite(angleDeg)) {
-                sendWsAck(client, seq, false, "servo", "Parametro 'angle_deg' nao finito.");
+            hasAngle1 = true;
+        }
+        if (!doc["angle_deg_2"].isNull()) {
+            if (!parseAngleValue(doc["angle_deg_2"], angle2Deg)) {
+                sendWsAck(client, seq, false, "servo", "Parametro 'angle_deg_2' deve estar entre 0 e 180.");
                 return;
             }
-            if (angleDeg < 0.0f) angleDeg = 0.0f;
-            if (angleDeg > 180.0f) angleDeg = 180.0f;
+            hasAngle2 = true;
         }
 
-        bridgeSetServoMode(manualMode, angleDeg);
+        bridgeSetServoManualAngles(manualMode, angle1Deg, angle2Deg, hasAngle1, hasAngle2);
         if (hasMirror) {
             bridgeSetServoMirror(mirrorVal);
         }
         sendWsAck(client, seq, true, "servo");
+        return;
+    }
+
+    if (strcmp(type, "servo_calibration") == 0) {
+        if (source == MotorCmdSource::WS_SRC) {
+            bridgeRecordWsHeartbeat();
+        }
+        if (!bridgeIsServoCalibEnabled()) {
+            sendWsAck(client, seq, false, "servo_calibration",
+                      "Servico de calibracao desativado no firmware (ENABLE_SERVO_CALIBRATION=0).");
+            return;
+        }
+
+        const char *action = doc["action"].as<const char *>();
+        if (action == nullptr) {
+            sendWsAck(client, seq, false, "servo_calibration", "Parametro 'action' obrigatorio.");
+            return;
+        }
+
+        if (strcmp(action, "start") == 0) {
+            const TelemetrySnapshot snap = bridgeGetTelemetry();
+            const bool ok = bridgeServoCalibStart(snap.servo_current_deg, snap.servo2_current_deg);
+            if (ok) {
+                bridgeEmitEvent("info", "servo", "Calibracao guiada iniciada: ajuste Servo 1 na altura maxima.");
+            }
+            sendWsAck(client, seq, ok, "servo_calibration",
+                      ok ? nullptr : "Falha ao iniciar calibracao.");
+            return;
+        }
+
+        if (strcmp(action, "set") == 0) {
+            float angleDeg = 0.0f;
+            if (doc["angle_deg"].isNull() || !parseAngleValue(doc["angle_deg"], angleDeg)) {
+                sendWsAck(client, seq, false, "servo_calibration",
+                          "Parametro 'angle_deg' deve ser numerico (0..180).");
+                return;
+            }
+            const bool ok = bridgeServoCalibSetAngle(angleDeg);
+            sendWsAck(client, seq, ok, "servo_calibration",
+                      ok ? nullptr : "Nenhuma calibracao ativa para ajustar angulo.");
+            return;
+        }
+
+        if (strcmp(action, "confirm") == 0) {
+            bool completed = false;
+            const bool ok = bridgeServoCalibConfirm(false, completed);
+            if (!ok) {
+                sendWsAck(client, seq, false, "servo_calibration",
+                          "Nenhuma calibracao ativa para confirmar.");
+                return;
+            }
+            if (completed) {
+                const ServoCalibrationState cal = bridgeGetServoCalibState();
+                bridgeEmitEvent("info", "servo",
+                                "Calibracao concluida e salva! S1=[%.1f..%.1f] S2=[%.1f..%.1f]",
+                                cal.s1_min_deg, cal.s1_max_deg, cal.s2_min_deg, cal.s2_max_deg);
+            } else {
+                const ServoCalibrationState cal = bridgeGetServoCalibState();
+                bridgeEmitEvent("info", "servo", "Etapa confirmada; avancando para '%s'.",
+                                bridgeCalibStepToStr(cal.step));
+            }
+            sendWsAck(client, seq, true, "servo_calibration");
+            return;
+        }
+
+        if (strcmp(action, "cancel") == 0) {
+            bridgeServoCalibCancel();
+            bridgeEmitEvent("warn", "servo", "Calibracao guiada cancelada.");
+            sendWsAck(client, seq, true, "servo_calibration");
+            return;
+        }
+
+        if (strcmp(action, "reset") == 0) {
+            const bool ok = bridgeServoCalibReset(false);
+            if (ok) {
+                bridgeEmitEvent("info", "servo", "Calibracao restaurada para os valores padrao.");
+            }
+            sendWsAck(client, seq, ok, "servo_calibration",
+                      ok ? nullptr : "Falha ao restaurar calibracao.");
+            return;
+        }
+
+        sendWsAck(client, seq, false, "servo_calibration", "Acao de calibracao desconhecida.");
         return;
     }
 
@@ -791,7 +996,8 @@ void onWsEvent(AsyncWebSocket *serverPtr, AsyncWebSocketClient *client, AwsEvent
             // Caminho rápido para frames únicos não fragmentados
             if (info->final && info->index == 0 && info->len == len) {
                 if (info->opcode == WS_TEXT && len <= MAX_WS_PAYLOAD_BYTES) {
-                    handleWsJsonMessage(client, reinterpret_cast<const char *>(data), len);
+                    handleJsonCommand(client, MotorCmdSource::WS_SRC,
+                                      reinterpret_cast<const char *>(data), len);
                 } else if (len > MAX_WS_PAYLOAD_BYTES) {
                     sendWsAck(client, 0, false, "ws", "Frame WebSocket excede 1024 bytes.");
                 }
@@ -815,7 +1021,7 @@ void onWsEvent(AsyncWebSocket *serverPtr, AsyncWebSocketClient *client, AwsEvent
 
             if (info->final && (info->index + len) >= info->len) {
                 if (!slot->overflow && slot->len > 0) {
-                    handleWsJsonMessage(client, slot->data, slot->len);
+                    handleJsonCommand(client, MotorCmdSource::WS_SRC, slot->data, slot->len);
                 } else if (slot->overflow) {
                     sendWsAck(client, 0, false, "ws", "Mensagem WebSocket excede 1024 bytes.");
                 }
@@ -840,10 +1046,12 @@ void vWebTelemetryTask(void *pvParameters) {
 
     wl_status_t lastStaStatus = WiFi.status();
     IPAddress lastStaIp = (lastStaStatus == WL_CONNECTED) ? WiFi.localIP() : IPAddress(0, 0, 0, 0);
+    uint8_t serialTickDivider = 0;
 
     for (;;) {
         esp_task_wdt_reset();
         ws.cleanupClients();
+        bridgeFlushPendingNvs();
 
         if (g_wifiReloadPending.load() &&
             (millis() - g_wifiReloadRequestMs.load() >= WIFI_RELOAD_DEBOUNCE_MS)) {
@@ -878,7 +1086,10 @@ void vWebTelemetryTask(void *pvParameters) {
             lastStaStatus = curStatus;
         }
 
-        if (ws.count() > 0 && ws.availableForWriteAll()) {
+        bool wsActive = (ws.count() > 0 && ws.availableForWriteAll());
+        const bool serialActive = bridgeIsSerialStreamActive();
+
+        if (wsActive || serialActive) {
             WebEvent evt{};
             int drained = 0;
             while (drained < 8 && bridgePopEvent(evt)) {
@@ -891,16 +1102,24 @@ void vWebTelemetryTask(void *pvParameters) {
 
                 String payload;
                 serializeJson(evtDoc, payload);
-                ws.textAll(payload);
+                if (wsActive && ws.availableForWriteAll()) {
+                    ws.textAll(payload);
+                } else {
+                    wsActive = false;
+                }
+                if (serialActive) {
+                    bridgeSerialWriteLine(payload.c_str());
+                }
                 ++drained;
 
-                if (!ws.availableForWriteAll()) {
+                if (!wsActive && !serialActive) {
                     break;
                 }
             }
         }
 
-        if (ws.count() > 0 && ws.availableForWriteAll()) {
+        const bool sendSerialTelemetry = serialActive && (serialTickDivider == 0);
+        if (wsActive || sendSerialTelemetry) {
             const TelemetrySnapshot snap = bridgeGetTelemetry();
             JsonDocument telDoc;
             JsonObject telRoot = telDoc.to<JsonObject>();
@@ -909,8 +1128,14 @@ void vWebTelemetryTask(void *pvParameters) {
 
             String payload;
             serializeJson(telDoc, payload);
-            ws.textAll(payload);
+            if (wsActive && ws.availableForWriteAll()) {
+                ws.textAll(payload);
+            }
+            if (sendSerialTelemetry) {
+                bridgeSerialWriteLine(payload.c_str());
+            }
         }
+        serialTickDivider = static_cast<uint8_t>((serialTickDivider + 1U) % 2U);
 
         vTaskDelayUntil(&lastWakeTime, periodTicks);
     }
@@ -921,6 +1146,19 @@ void vWebTelemetryTask(void *pvParameters) {
 void webServerRequestWifiReload() {
     g_wifiReloadRequestMs.store(millis());
     g_wifiReloadPending.store(true);
+}
+
+bool webServerHandleSerialJsonLine(const char *line) {
+    if (line == nullptr || line[0] == '\0') {
+        return false;
+    }
+    const size_t len = strlen(line);
+    if (len > MAX_WS_PAYLOAD_BYTES) {
+        bridgeSerialWriteLine("{\"type\":\"ack\",\"seq\":0,\"ok\":false,\"cmd\":\"serial\",\"error\":\"Linha JSON excede 1024 bytes.\"}");
+        return true;
+    }
+    handleJsonCommand(nullptr, MotorCmdSource::SERIAL_SRC, line, len);
+    return true;
 }
 
 bool webServerInit() {

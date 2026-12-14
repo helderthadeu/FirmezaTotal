@@ -24,8 +24,15 @@ export function createDefaultSystemConfig() {
     servo: {
       mode: 'auto',
       angle_deg: 90,
+      angle_deg_2: 90,
       invert: HW_CONSTANTS.INVERT_SERVO_DIRECTION,
       mirror: HW_CONSTANTS.SERVO_2_MIRROR,
+      s1_min_deg: HW_CONSTANTS.SERVO_1_MIN_DEG,
+      s1_max_deg: HW_CONSTANTS.SERVO_1_MAX_DEG,
+      s2_min_deg: HW_CONSTANTS.SERVO_2_MIN_DEG,
+      s2_max_deg: HW_CONSTANTS.SERVO_2_MAX_DEG,
+      calibrated: false,
+      calibration_enabled: true,
     },
   };
 }
@@ -134,6 +141,13 @@ function normalizeSystemConfig(raw) {
     HW_CONSTANTS.SERVO_ABS_MIN_DEG,
     HW_CONSTANTS.SERVO_ABS_MAX_DEG
   );
+  const angleDeg2 = clamp(
+    Number(srcServo.angle_deg_2 ?? defaults.servo.angle_deg_2),
+    HW_CONSTANTS.SERVO_ABS_MIN_DEG,
+    HW_CONSTANTS.SERVO_ABS_MAX_DEG
+  );
+  const clampCalAngle = (val, fallback) =>
+    clamp(Number(val ?? fallback), HW_CONSTANTS.SERVO_ABS_MIN_DEG, HW_CONSTANTS.SERVO_ABS_MAX_DEG);
 
   return {
     wifi: {
@@ -149,8 +163,18 @@ function normalizeSystemConfig(raw) {
     servo: {
       mode: servoMode,
       angle_deg: angleDeg,
+      angle_deg_2: angleDeg2,
       invert: typeof srcServo.invert === 'boolean' ? srcServo.invert : defaults.servo.invert,
       mirror: typeof srcServo.mirror === 'boolean' ? srcServo.mirror : defaults.servo.mirror,
+      s1_min_deg: clampCalAngle(srcServo.s1_min_deg, defaults.servo.s1_min_deg),
+      s1_max_deg: clampCalAngle(srcServo.s1_max_deg, defaults.servo.s1_max_deg),
+      s2_min_deg: clampCalAngle(srcServo.s2_min_deg, defaults.servo.s2_min_deg),
+      s2_max_deg: clampCalAngle(srcServo.s2_max_deg, defaults.servo.s2_max_deg),
+      calibrated: Boolean(srcServo.calibrated),
+      calibration_enabled:
+        typeof srcServo.calibration_enabled === 'boolean'
+          ? srcServo.calibration_enabled
+          : defaults.servo.calibration_enabled,
     },
   };
 }
@@ -248,6 +272,25 @@ export async function getSystemConfig({ mode, wsUrl, simulator, store, forceHttp
         HW_CONSTANTS.SERVO_ABS_MAX_DEG
       );
     }
+    if (
+      localCfg.servo.mode === 'manual' &&
+      typeof state.telemetry.servo?.raw_target_deg_2 === 'number'
+    ) {
+      localCfg.servo.angle_deg_2 = clamp(
+        state.telemetry.servo.raw_target_deg_2,
+        HW_CONSTANTS.SERVO_ABS_MIN_DEG,
+        HW_CONSTANTS.SERVO_ABS_MAX_DEG
+      );
+    }
+    const cal = state.telemetry.servo?.calibration;
+    if (cal && typeof cal === 'object') {
+      if (typeof cal.s1_min_deg === 'number') localCfg.servo.s1_min_deg = cal.s1_min_deg;
+      if (typeof cal.s1_max_deg === 'number') localCfg.servo.s1_max_deg = cal.s1_max_deg;
+      if (typeof cal.s2_min_deg === 'number') localCfg.servo.s2_min_deg = cal.s2_min_deg;
+      if (typeof cal.s2_max_deg === 'number') localCfg.servo.s2_max_deg = cal.s2_max_deg;
+      if (typeof cal.calibrated === 'boolean') localCfg.servo.calibrated = cal.calibrated;
+      if (typeof cal.enabled === 'boolean') localCfg.servo.calibration_enabled = cal.enabled;
+    }
   }
 
   if (simulator?.isRunning?.() && typeof simCfg?.servoInvert === 'boolean') {
@@ -339,10 +382,37 @@ function validateAndMergeLocalPayload(prevConfig, payload) {
   if (servo.angle_deg !== undefined) {
     const ang = Number(servo.angle_deg);
     if (!Number.isFinite(ang) || ang < 0 || ang > 180) {
-      throw new Error('Ângulo do servo deve estar entre 0 e 180 graus.');
+      throw new Error('Ângulo do Servo 1 deve estar entre 0 e 180 graus.');
     }
     servoAngle = ang;
   }
+
+  let servoAngle2 = prevConfig.servo.angle_deg_2;
+  if (servo.angle_deg_2 !== undefined) {
+    const ang2 = Number(servo.angle_deg_2);
+    if (!Number.isFinite(ang2) || ang2 < 0 || ang2 > 180) {
+      throw new Error('Ângulo do Servo 2 deve estar entre 0 e 180 graus.');
+    }
+    servoAngle2 = ang2;
+  }
+
+  const readEndpoint = (val, prevVal, label) => {
+    if (val === undefined) return { val: prevVal, changed: false };
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0 || n > 180) {
+      throw new Error(`${label} deve estar entre 0 e 180 graus.`);
+    }
+    return { val: n, changed: true };
+  };
+
+  const s1Min = readEndpoint(servo.s1_min_deg, prevConfig.servo.s1_min_deg, 'S1 mínimo');
+  const s1Max = readEndpoint(servo.s1_max_deg, prevConfig.servo.s1_max_deg, 'S1 máximo');
+  const s2Min = readEndpoint(servo.s2_min_deg, prevConfig.servo.s2_min_deg, 'S2 mínimo');
+  const s2Max = readEndpoint(servo.s2_max_deg, prevConfig.servo.s2_max_deg, 'S2 máximo');
+  const calibrated =
+    servo.calibrated !== undefined
+      ? Boolean(servo.calibrated)
+      : prevConfig.servo.calibrated || s1Min.changed || s1Max.changed || s2Min.changed || s2Max.changed;
 
   return {
     wifi: {
@@ -358,8 +428,15 @@ function validateAndMergeLocalPayload(prevConfig, payload) {
     servo: {
       mode: servoMode,
       angle_deg: servoAngle,
+      angle_deg_2: servoAngle2,
       invert: servoInvert,
       mirror: servoMirror,
+      s1_min_deg: s1Min.val,
+      s1_max_deg: s1Max.val,
+      s2_min_deg: s2Min.val,
+      s2_max_deg: s2Max.val,
+      calibrated,
+      calibration_enabled: prevConfig.servo.calibration_enabled,
     },
   };
 }

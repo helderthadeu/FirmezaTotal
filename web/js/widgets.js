@@ -1,6 +1,7 @@
 const VALID_TOF_STATUSES = new Set([5, 6, 9, 10]);
-const TOF_ACTIVE_MAX_MM = 220;
-const CHART_DIST_MAX_MM = 250;
+const TOF_GROUND_REF_MM = 25;
+const TOF_ACTIVE_MAX_MM = 50;
+const CHART_DIST_MAX_MM = 60;
 const CHART_MAX_POINTS = 120;
 const STEER_DEFAULT_MAX_HOLD_MS = 3000;
 
@@ -36,15 +37,15 @@ function formatLogTime(entry) {
 }
 
 function getThermalColors(distMm) {
-  if (distMm <= 70) {
-    const t = clamp(distMm / 70, 0, 1);
+  if (distMm <= 15) {
+    const t = clamp(distMm / 15, 0, 1);
     const alpha = (0.44 - t * 0.12).toFixed(2);
     return {
       bg: `rgba(239, 68, 68, ${alpha})`,
       border: 'rgba(248, 113, 113, 0.72)'
     };
   }
-  if (distMm <= 140) {
+  if (distMm <= 30) {
     return {
       bg: 'rgba(245, 158, 11, 0.28)',
       border: 'rgba(251, 191, 36, 0.65)'
@@ -134,8 +135,27 @@ export function createWidgets() {
     btnServoAuto: document.getElementById('btn-servo-auto'),
     btnServoManual: document.getElementById('btn-servo-manual'),
     toggleServoMirror: document.getElementById('toggle-servo-mirror'),
+    badgeServoCalib: document.getElementById('badge-servo-calib'),
+    valServo1Range: document.getElementById('val-servo1-range'),
+    valServo2Range: document.getElementById('val-servo2-range'),
+    btnOpenCalib: document.getElementById('btn-open-calib'),
     servoManualControls: document.getElementById('servo-manual-controls'),
     valServoManualInput: document.getElementById('val-servo-manual-input'),
+    valServo2ManualInput: document.getElementById('val-servo2-manual-input'),
+
+    // Modal de Calibração
+    calibModal: document.getElementById('calib-modal'),
+    calibSteps: Array.from(document.querySelectorAll('[data-calib-step]')),
+    calibCards: Array.from(document.querySelectorAll('[data-calib-card]')),
+    calibInstruction: document.getElementById('calib-instruction'),
+    calibControlLabel: document.getElementById('calib-control-label'),
+    calibSlider: document.getElementById('calib-slider'),
+    calibInput: document.getElementById('calib-input'),
+    valCalibS1Max: document.getElementById('val-calib-s1-max'),
+    valCalibS1Min: document.getElementById('val-calib-s1-min'),
+    valCalibS2Max: document.getElementById('val-calib-s2-max'),
+    valCalibS2Min: document.getElementById('val-calib-s2-min'),
+    btnCalibConfirm: document.getElementById('btn-calib-confirm'),
 
     // Telemetry & System
     canvasTelemetryChart: document.getElementById('canvas-telemetry-chart'),
@@ -215,6 +235,8 @@ export function createWidgets() {
   let lastState = null;
   let lastLogSignature = '';
   let lastTelemetryMirror = null;
+  let lastRenderedCalibStep = null;
+  let lastRenderedCalibAngle = null;
 
   function updateBidirBar(barEl, valEl, rawPwm, type) {
     const pwm = isFiniteNum(rawPwm) ? clamp(Math.round(rawPwm), -255, 255) : 0;
@@ -445,7 +467,7 @@ export function createWidgets() {
         const isNearest =
           minDist !== null &&
           minDist <= TOF_ACTIVE_MAX_MM &&
-          Math.abs(dist - minDist) <= 12;
+          Math.abs(dist - minDist) <= 4;
 
         slot.cell.classList.remove('tof-cell--invalid');
         slot.cell.classList.toggle('tof-cell--nearest', isNearest);
@@ -480,7 +502,7 @@ export function createWidgets() {
     }
 
     if (dom.barTofProximity) {
-      if (minDist !== null && validZones >= 2) {
+      if (minDist !== null) {
         const clamped = clamp(minDist, 0, TOF_ACTIVE_MAX_MM);
         const pct = ((TOF_ACTIVE_MAX_MM - clamped) / TOF_ACTIVE_MAX_MM) * 100;
         dom.barTofProximity.style.width = `${pct.toFixed(1)}%`;
@@ -570,6 +592,110 @@ export function createWidgets() {
       dom.valServoManualInput.textContent = `${Math.round(servo.manual_deg ?? servo.manualDeg)}°`;
     }
 
+    const cal = servo.calibration || {};
+    const calibEnabled = cal.enabled !== false;
+    if (dom.badgeServoCalib) {
+      if (!calibEnabled) {
+        dom.badgeServoCalib.className = 'badge badge-neutral';
+        dom.badgeServoCalib.textContent = 'DESATIVADO';
+      } else if (cal.active) {
+        dom.badgeServoCalib.className = 'badge badge-warn';
+        dom.badgeServoCalib.textContent = `ETAPA ${cal.step_index || 1}/4`;
+      } else if (cal.calibrated) {
+        dom.badgeServoCalib.className = 'badge badge-ok';
+        dom.badgeServoCalib.textContent = 'CALIBRADO';
+      } else {
+        dom.badgeServoCalib.className = 'badge badge-neutral';
+        dom.badgeServoCalib.textContent = 'PADRÃO';
+      }
+    }
+    if (dom.btnOpenCalib) {
+      dom.btnOpenCalib.disabled = !calibEnabled;
+      dom.btnOpenCalib.textContent = cal.active ? 'Calibrando...' : 'Calibrar';
+    }
+    if (dom.valServo1Range) {
+      const s1Min = isFiniteNum(cal.s1_min_deg) ? cal.s1_min_deg : 180;
+      const s1Max = isFiniteNum(cal.s1_max_deg) ? cal.s1_max_deg : 70;
+      dom.valServo1Range.textContent = `S1: ${s1Min.toFixed(0)}°→${s1Max.toFixed(0)}°`;
+    }
+    if (dom.valServo2Range) {
+      const s2Min = isFiniteNum(cal.s2_min_deg) ? cal.s2_min_deg : 90;
+      const s2Max = isFiniteNum(cal.s2_max_deg) ? cal.s2_max_deg : 130;
+      dom.valServo2Range.textContent = `S2: ${s2Min.toFixed(0)}°→${s2Max.toFixed(0)}°`;
+    }
+
+    if (dom.calibModal && !dom.calibModal.hidden) {
+      const stepIdx = isFiniteNum(cal.step_index) ? cal.step_index : 0;
+      for (const pill of dom.calibSteps) {
+        const pillStep = Number(pill.dataset.calibStep);
+        pill.classList.toggle('is-active', cal.active && pillStep === stepIdx);
+        pill.classList.toggle('is-done', cal.active && pillStep < stepIdx);
+      }
+      for (const card of dom.calibCards) {
+        const cardStep = Number(card.dataset.calibCard);
+        card.classList.toggle('is-active', cal.active && cardStep === stepIdx);
+      }
+
+      const stepTexts = {
+        1: {
+          label: 'Servo 1 (CH0) — Altura Máxima',
+          instr: 'Etapa 1/4: Ajuste o ângulo do Servo 1 (CH0) até a suspensão atingir a ALTURA MÁXIMA e clique em Confirmar.',
+          btn: 'Confirmar e Avançar',
+        },
+        2: {
+          label: 'Servo 1 (CH0) — Altura Mínima',
+          instr: 'Etapa 2/4: Ajuste o ângulo do Servo 1 (CH0) até a suspensão atingir a ALTURA MÍNIMA e clique em Confirmar.',
+          btn: 'Confirmar e Avançar',
+        },
+        3: {
+          label: 'Servo 2 (CH1) — Altura Máxima',
+          instr: 'Etapa 3/4: Ajuste o ângulo do Servo 2 (CH1) até a suspensão atingir a ALTURA MÁXIMA e clique em Confirmar.',
+          btn: 'Confirmar e Avançar',
+        },
+        4: {
+          label: 'Servo 2 (CH1) — Altura Mínima',
+          instr: 'Etapa 4/4: Ajuste o ângulo do Servo 2 (CH1) até a suspensão atingir a ALTURA MÍNIMA e clique em Salvar.',
+          btn: 'Confirmar e Salvar',
+        },
+      };
+      const meta = stepTexts[stepIdx] || {
+        label: 'Aguardando início da calibração...',
+        instr: 'Iniciando serviço de calibração no controlador...',
+        btn: 'Confirmar',
+      };
+      if (dom.calibControlLabel) dom.calibControlLabel.textContent = meta.label;
+      if (dom.calibInstruction) dom.calibInstruction.textContent = meta.instr;
+      if (dom.btnCalibConfirm) {
+        dom.btnCalibConfirm.textContent = meta.btn;
+        dom.btnCalibConfirm.disabled = !cal.active;
+      }
+
+      const dS1Max = isFiniteNum(cal.draft_s1_max_deg) ? cal.draft_s1_max_deg : (cal.s1_max_deg ?? 10);
+      const dS1Min = isFiniteNum(cal.draft_s1_min_deg) ? cal.draft_s1_min_deg : (cal.s1_min_deg ?? 170);
+      const dS2Max = isFiniteNum(cal.draft_s2_max_deg) ? cal.draft_s2_max_deg : (cal.s2_max_deg ?? 170);
+      const dS2Min = isFiniteNum(cal.draft_s2_min_deg) ? cal.draft_s2_min_deg : (cal.s2_min_deg ?? 10);
+      if (dom.valCalibS1Max) dom.valCalibS1Max.textContent = `${Number(dS1Max).toFixed(1)}°`;
+      if (dom.valCalibS1Min) dom.valCalibS1Min.textContent = `${Number(dS1Min).toFixed(1)}°`;
+      if (dom.valCalibS2Max) dom.valCalibS2Max.textContent = `${Number(dS2Max).toFixed(1)}°`;
+      if (dom.valCalibS2Min) dom.valCalibS2Min.textContent = `${Number(dS2Min).toFixed(1)}°`;
+
+      if (cal.active && isFiniteNum(cal.live_angle_deg)) {
+        const stepChanged = stepIdx !== lastRenderedCalibStep;
+        const angleChanged = cal.live_angle_deg !== lastRenderedCalibAngle;
+        const userEditing =
+          document.activeElement === dom.calibInput || document.activeElement === dom.calibSlider;
+        if (stepChanged || (angleChanged && !userEditing)) {
+          lastRenderedCalibStep = stepIdx;
+          lastRenderedCalibAngle = cal.live_angle_deg;
+          if (dom.calibSlider) dom.calibSlider.value = String(cal.live_angle_deg);
+          if (dom.calibInput) dom.calibInput.value = String(cal.live_angle_deg);
+        }
+      }
+    } else {
+      lastRenderedCalibStep = null;
+      lastRenderedCalibAngle = null;
+    }
+
     const surface = ensureCanvasSize(dom.canvasServoGauge);
     if (!surface) return;
 
@@ -589,7 +715,8 @@ export function createWidgets() {
     ctx.fillText('● S1 CH0', 10, 8);
     ctx.textAlign = 'right';
     ctx.fillStyle = '#c084fc';
-    ctx.fillText(mirror ? 'S2 CH1 (ESP) ●' : 'S2 CH1 (SIN) ●', width - 10, 8);
+    const s2Label = cal.calibrated ? 'S2 CH1 (CAL) ●' : (mirror ? 'S2 CH1 (ESP) ●' : 'S2 CH1 (SIN) ●');
+    ctx.fillText(s2Label, width - 10, 8);
 
     // Arco de fundo total 0°..180°
     ctx.beginPath();
@@ -740,8 +867,8 @@ export function createWidgets() {
     ctx.fillStyle = '#cbd5e1';
     ctx.fillText('Servo 2 (°)', servo2LegendX + 19, legendY);
 
-    // Grid horizontal leve (0..250 mm)
-    const gridSteps = [0, 50, 100, 150, 200, 250];
+    // Grid horizontal leve (0..60 mm)
+    const gridSteps = [0, 10, 20, 30, 40, 50, 60];
     ctx.font = '500 10px "JetBrains Mono", Consolas, monospace';
     for (const mm of gridSteps) {
       const y = distToY(mm);
@@ -766,13 +893,29 @@ export function createWidgets() {
       ctx.fillText(`${deg}°`, pad.left + pw + 6, y);
     }
 
-    // Linha tracejada de referência nos 220 mm
-    const y220 = distToY(TOF_ACTIVE_MAX_MM);
+    // Linha de referência do solo plano (25 mm)
+    const yGround = distToY(TOF_GROUND_REF_MM);
+    ctx.save();
+    ctx.beginPath();
+    ctx.setLineDash([3, 4]);
+    ctx.moveTo(pad.left, yGround);
+    ctx.lineTo(pad.left + pw, yGround);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = '#7dd3fc';
+    ctx.textAlign = 'left';
+    ctx.fillText('25 mm (solo)', pad.left + 4, yGround - 8);
+
+    // Linha tracejada de referência no teto da faixa ativa (50 mm)
+    const yMax = distToY(TOF_ACTIVE_MAX_MM);
     ctx.save();
     ctx.beginPath();
     ctx.setLineDash([6, 4]);
-    ctx.moveTo(pad.left, y220);
-    ctx.lineTo(pad.left + pw, y220);
+    ctx.moveTo(pad.left, yMax);
+    ctx.lineTo(pad.left + pw, yMax);
     ctx.strokeStyle = 'rgba(245, 158, 11, 0.78)';
     ctx.lineWidth = 1.25;
     ctx.stroke();
@@ -780,7 +923,7 @@ export function createWidgets() {
 
     ctx.fillStyle = '#fbbf24';
     ctx.textAlign = 'right';
-    ctx.fillText('220 mm', pad.left + pw - 4, y220 - 8);
+    ctx.fillText('50 mm', pad.left + pw - 4, yMax - 8);
 
     const history = Array.isArray(state?.history) ? state.history.slice(-CHART_MAX_POINTS) : [];
     if (history.length === 0) {

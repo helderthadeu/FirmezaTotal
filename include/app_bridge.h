@@ -6,6 +6,7 @@
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/semphr.h>
 
 enum class MotorCmdSource : uint8_t {
     SERIAL_SRC = 0,
@@ -28,6 +29,30 @@ enum class RoutineName : uint8_t {
     ABORT = 3
 };
 
+enum class ServoCalibStep : uint8_t {
+    IDLE   = 0,
+    S1_MAX = 1,
+    S1_MIN = 2,
+    S2_MAX = 3,
+    S2_MIN = 4
+};
+
+struct ServoCalibrationState {
+    bool           enabled;
+    bool           calibrated;
+    bool           active;
+    ServoCalibStep step;
+    float          live_angle_deg;
+    float          s1_min_deg;
+    float          s1_max_deg;
+    float          s2_min_deg;
+    float          s2_max_deg;
+    float          draft_s1_max_deg;
+    float          draft_s1_min_deg;
+    float          draft_s2_max_deg;
+    float          draft_s2_min_deg;
+};
+
 struct MotorCmd {
     MotorCmdType   type;
     MotorCmdSource source;
@@ -47,8 +72,14 @@ struct SystemConfig {
     int   motor_default_speed;
     bool  servo_manual_mode;
     float servo_manual_angle_deg;
+    float servo2_manual_angle_deg;
     bool  servo_invert;
     bool  servo_mirror;
+    float servo1_min_deg;
+    float servo1_max_deg;
+    float servo2_min_deg;
+    float servo2_max_deg;
+    bool  servo_calibrated;
 };
 
 struct TelemetrySnapshot {
@@ -69,6 +100,7 @@ struct TelemetrySnapshot {
     float    servo_current_deg;
     uint16_t servo_pulse_us;
     uint16_t servo_ticks;
+    float    servo2_raw_target_deg;
     float    servo2_current_deg;
     uint16_t servo2_pulse_us;
     uint16_t servo2_ticks;
@@ -111,8 +143,8 @@ void bridgeUpdateTofTelemetry(bool ok, const int16_t zonesMm[16], const uint8_t 
                               uint32_t recoveries, uint32_t lastFrameMs);
 void bridgeUpdateServoTelemetry(bool enabled, bool ok, bool manualMode, bool mirror,
                                 float rawTargetDeg, float currentDeg, uint16_t pulseUs,
-                                uint16_t ticks, float currentDeg2, uint16_t pulseUs2,
-                                uint16_t ticks2, uint16_t lockoutMs);
+                                uint16_t ticks, float rawTargetDeg2, float currentDeg2,
+                                uint16_t pulseUs2, uint16_t ticks2, uint16_t lockoutMs);
 void bridgeUpdateMotorTelemetry(bool enabled, int16_t speedA, int16_t speedB, int16_t defaultSpeed,
                                 bool kickActive, uint32_t steerHoldMs, uint32_t steerMaxHoldMs,
                                 bool steerCutoff, RoutineName activeRoutine);
@@ -130,15 +162,38 @@ void     bridgeNotifyWsClientCount(uint32_t count);
 uint32_t bridgeGetWsClientCount();
 
 void  bridgeSetServoMode(bool manualMode, float angleDeg);
+void  bridgeSetServoManualAngles(bool manualMode, float angle1Deg, float angle2Deg,
+                                 bool updateAngle1 = true, bool updateAngle2 = true);
 void  bridgeSetServoInvert(bool invert);
 void  bridgeSetServoMirror(bool mirror);
 bool  bridgeIsServoManual();
 float bridgeGetServoManualAngle();
+float bridgeGetServo2ManualAngle();
 bool  bridgeIsServoInverted();
 bool  bridgeIsServoMirror();
 
+void                  bridgeSetServoCalibEnabled(bool enabled);
+bool                  bridgeIsServoCalibEnabled();
+bool                  bridgeIsServoCalibActive();
+ServoCalibrationState bridgeGetServoCalibState();
+bool                  bridgeServoCalibStart(float currentDeg1, float currentDeg2);
+bool                  bridgeServoCalibSetAngle(float angleDeg);
+bool                  bridgeServoCalibConfirm(bool persistImmediately, bool &outCompleted);
+bool                  bridgeServoCalibCancel();
+bool                  bridgeServoCalibReset(bool persistImmediately);
+void                  bridgeFlushPendingNvs();
+const char           *bridgeCalibStepToStr(ServoCalibStep step);
+
 void bridgeEmitEvent(const char *level, const char *source, const char *fmt, ...);
 bool bridgePopEvent(WebEvent &outEvt);
+
+bool bridgeLockSerial(TickType_t timeoutTicks);
+void bridgeUnlockSerial();
+bool bridgeSerialWriteLine(const char *line);
+
+void bridgeSetSerialStreamEnabled(bool enabled);
+void bridgeTouchSerialStream();
+bool bridgeIsSerialStreamActive();
 
 const char *bridgeRoutineToStr(RoutineName r);
 const char *bridgeResetReasonToStr(esp_reset_reason_t reason);

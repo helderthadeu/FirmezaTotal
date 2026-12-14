@@ -26,18 +26,40 @@
 #define VL53L5CX_ADDR 0x29
 
 // Recuperação e boot
-#define TOF_MAX_ERRORS      5     // leituras com erro consecutivas antes de reiniciar
-#define TOF_STALE_MS        1500  // sem nenhum frame válido por este tempo -> reiniciar
-#define TOF_LPN_PIN         -1    // opcional: GPIO ligado ao LPn para reset por hardware (-1 = não usado)
-#define BOOT_INIT_RETRIES   3     // tentativas iniciais no setup() antes de delegar às tasks
-#define WDT_TIMEOUT_SECONDS 10    // timeout do Task Watchdog Timer (acima do upload de firmware do ToF)
+#define TOF_MAX_ERRORS          5     // leituras com erro consecutivas antes de reiniciar
+#define TOF_STALE_MS            1500  // sem nenhum frame válido por este tempo -> reiniciar
+#define TOF_MAX_STALE_BACKOFF_MS 12000 // teto de backoff quando o sensor não entrega frames
+#define TOF_I2C_MAX_PACKET_SIZE 128   // tamanho de pacote I2C no ESP32 (reduz transações no upload)
+#define TOF_LPN_PIN             -1    // opcional: GPIO ligado ao LPn para reset por hardware (-1 = não usado)
+#define BOOT_INIT_RETRIES       3     // tentativas iniciais no setup() antes de delegar às tasks
+#define WDT_TIMEOUT_SECONDS     20    // margem >2x acima do upload de firmware do ToF + flash LittleFS
 
 // Flags de recursos / logs
 #define ENABLE_SERVO             1   // 0 = desativa PCA9685/servos; 1 = ativa
+#ifndef ENABLE_SERVO_CALIBRATION
+#define ENABLE_SERVO_CALIBRATION 1   // 0 = desativa servico de calibracao; 1 = ativa
+#endif
 #define ENABLE_MOTORS            1   // 0 = desativa Motor Shield (L293D); 1 = ativa
-#define ENABLE_SPEED_CALC        0   // 1 = usa velocidade do encoder no lockout; 0 = ignora velocidade
+#ifndef ENABLE_SPEED_CALC
+#define ENABLE_SPEED_CALC        0   // 0 = desativa calculo de velocidade (lockout fixo); 1 = ativa
+#endif
 #define ENABLE_RESULTS_PRINT     0   // 0 = desativa prints periódicos de resultados; 1 = ativa
 #define SENSOR_PRINT_INTERVAL_MS 300 // intervalo entre prints da matriz ToF no Serial
+
+// Fonte de velocidade e modelo longitudinal por aceleração do Motor A
+#define SPEED_CALC_SOURCE_ENCODER 0
+#define SPEED_CALC_SOURCE_MOTOR   1
+#ifndef SPEED_CALC_SOURCE
+#define SPEED_CALC_SOURCE         SPEED_CALC_SOURCE_MOTOR
+#endif
+
+#define MOTOR_SPEED_SAMPLE_MS     50     // taxa de integração longitudinal (20 Hz)
+#define MOTOR_SPEED_DEADZONE_PWM  45     // PWM mínimo para vencer atrito estático
+#define MOTOR_SPEED_MAX_KMH       12.5f  // velocidade máxima estimada em PWM 255
+#define MOTOR_ACCEL_TAU_S         0.45f  // constante de tempo de aceleração
+#define MOTOR_DECEL_TAU_S         0.30f  // constante de tempo de desaceleração/arrasto
+#define MOTOR_REVERSE_BRAKE_TAU_S 0.15f  // constante de tempo de frenagem ao inverter sentido
+#define MOTOR_SPEED_STOP_EPS_KMH  0.05f  // limiar para zerar velocidade residual
 
 // Motor Shield (ESP8266 L293D/L293DD via jumpers)
 // Mapeamento validado na bancada (CA/CB cruzados em relação a PWMA/PWMB neste shield):
@@ -71,17 +93,28 @@
 #define TARGET_SERVO_CHANNEL_2  1
 #define SERVO_2_MIRROR_DEFAULT  true
 
-static float computeServo2Angle(float angle1Deg, bool mirror) {
-    if (angle1Deg < 0.0f) angle1Deg = 0.0f;
-    if (angle1Deg > 180.0f) angle1Deg = 180.0f;
-    return mirror ? (180.0f - angle1Deg) : angle1Deg;
+static float lerpClampedAngle(float minDeg, float maxDeg, float normHeight) {
+    if (normHeight < 0.0f) normHeight = 0.0f;
+    if (normHeight > 1.0f) normHeight = 1.0f;
+    float deg = minDeg + normHeight * (maxDeg - minDeg);
+    if (deg < 0.0f) deg = 0.0f;
+    if (deg > 180.0f) deg = 180.0f;
+    return deg;
 }
 
+struct ServoAutoTarget {
+    float normHeight;
+    float rawNormHeight;
+};
 
-// Mapeamento em tempo real: distância (mm) -> ângulo do servo (~8°/cm)
-#define TOF_MIN_DIST_MM         0.0f   // <= 2 cm -> curso máximo (170° ou 10° se invertido)
-#define TOF_MAX_DIST_MM         220.0f  // >= 22 cm (ou sem alvo) -> curso mínimo (faixa ativa de 20 cm)
-#define TOF_MIN_ACTIVE_ZONES    2       // mínimo de zonas válidas para aceitar medição (ignora 1 pixel ruidoso)
+
+// Mapeamento em tempo real: distância (mm) -> altura normalizada (0..1)
+// Sensor montado a ~25 mm (2,5 cm) do solo: faixa ativa simétrica 0..50 mm
+// (2,2°/mm no Servo 1 [180°->70°] e 0,8°/mm no Servo 2 [90°->130°]).
+#define TOF_GROUND_REF_MM       25.0f   // altura nominal do sensor em relação ao chão plano
+#define TOF_MIN_DIST_MM         0.0f    // <= 0 mm -> altura mínima da suspensão
+#define TOF_MAX_DIST_MM         50.0f   // >= 50 mm (ou ponto sem retorno válido) -> altura máxima da suspensão
+#define TOF_MIN_ACTIVE_ZONES    2       // mínimo de referência para diagnósticos de zonas válidas
 
 #define SERVO_MIN_ANGLE_DEG     10.0f   // longe / sem obstáculo (160° úteis => 8°/cm)
 #define SERVO_MAX_ANGLE_DEG     170.0f  // obstáculo muito próximo
@@ -93,31 +126,27 @@ static float computeServo2Angle(float angle1Deg, bool mirror) {
 
 // FreeRTOS
 SemaphoreHandle_t i2cMutex = NULL;
-SemaphoreHandle_t serialMutex = NULL;
 QueueHandle_t angleQueue = NULL;
-std::atomic<float> g_lastTofRawAngle{SERVO_MAX_ANGLE_DEG};
+std::atomic<float> g_lastTofRawHeight{0.0f};
+std::atomic<int16_t> g_tractionMotorPwm{0};
 
 // ------------------------------------------------------------------
 // Logs seriais thread-safe
 // ------------------------------------------------------------------
 void serialPrintRaw(const char *msg) {
-    if (serialMutex != NULL) {
-        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            Serial.print(msg);
-            xSemaphoreGive(serialMutex);
-        }
-    } else {
+    if (bridgeLockSerial(pdMS_TO_TICKS(100))) {
+        Serial.print(msg);
+        bridgeUnlockSerial();
+    } else if (xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED) {
         Serial.print(msg);
     }
 }
 
 void serialPrintln(const char *msg) {
-    if (serialMutex != NULL) {
-        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            Serial.println(msg);
-            xSemaphoreGive(serialMutex);
-        }
-    } else {
+    if (bridgeLockSerial(pdMS_TO_TICKS(100))) {
+        Serial.println(msg);
+        bridgeUnlockSerial();
+    } else if (xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED) {
         Serial.println(msg);
     }
 }
@@ -132,17 +161,67 @@ void serialPrintf(const char *fmt, ...) {
 }
 
 // ------------------------------------------------------------------
-// Encoder / velocidade
+// Velocidade (estimativa por aceleração do Motor A ou encoder ótico)
 // ------------------------------------------------------------------
 #if ENABLE_SPEED_CALC
+std::atomic<float> currentVehicleSpeedKmH(0.0f);
+
+#if SPEED_CALC_SOURCE == SPEED_CALC_SOURCE_MOTOR
+void vSpeedCalculationTask(void *pvParameters) {
+    esp_task_wdt_add(NULL);
+
+    const TickType_t samplingTicks = pdMS_TO_TICKS(MOTOR_SPEED_SAMPLE_MS);
+    TickType_t lastWake = xTaskGetTickCount();
+    uint32_t lastMs = millis();
+    float signedSpeedKmh = 0.0f;
+
+    for (;;) {
+        vTaskDelayUntil(&lastWake, samplingTicks);
+        esp_task_wdt_reset();
+
+        uint32_t now = millis();
+        float dt = (now - lastMs) / 1000.0f;
+        lastMs = now;
+        if (dt <= 0.0f) continue;
+        if (dt > 0.5f) dt = 0.5f;
+
+        int16_t pwm = g_tractionMotorPwm.load();
+        int absPwm = (pwm >= 0) ? pwm : -pwm;
+
+        float targetSignedKmh = 0.0f;
+        if (absPwm > MOTOR_SPEED_DEADZONE_PWM) {
+            float effectiveNorm = (float)(absPwm - MOTOR_SPEED_DEADZONE_PWM) /
+                                  (float)(255 - MOTOR_SPEED_DEADZONE_PWM);
+            if (effectiveNorm > 1.0f) effectiveNorm = 1.0f;
+            float magKmh = effectiveNorm * MOTOR_SPEED_MAX_KMH;
+            targetSignedKmh = (pwm > 0) ? magKmh : -magKmh;
+        }
+
+        float tau = MOTOR_DECEL_TAU_S;
+        if ((signedSpeedKmh * targetSignedKmh) < 0.0f) {
+            tau = MOTOR_REVERSE_BRAKE_TAU_S;
+        } else if (fabsf(targetSignedKmh) > fabsf(signedSpeedKmh)) {
+            tau = MOTOR_ACCEL_TAU_S;
+        }
+
+        float alpha = (tau > 0.0f) ? (1.0f - expf(-dt / tau)) : 1.0f;
+        signedSpeedKmh += (targetSignedKmh - signedSpeedKmh) * alpha;
+        if (targetSignedKmh == 0.0f && fabsf(signedSpeedKmh) < MOTOR_SPEED_STOP_EPS_KMH) {
+            signedSpeedKmh = 0.0f;
+        }
+
+        float speedKmh = fabsf(signedSpeedKmh);
+        currentVehicleSpeedKmH.store(speedKmh);
+        bridgeUpdateVehicleTelemetry(true, speedKmh, 0);
+    }
+}
+#else
 // ATENÇÃO: GPIO34 é somente entrada e NÃO tem pull-up interno.
 // Use pull-up externo (10k para 3V3) ou mude para um pino como o 27.
 #define ENCODER_PIN 34
 #define ENCODER_DEBOUNCE_US 200
 #define PULSES_PER_REV 20.0f
 #define WHEEL_DIAMETER_M 0.065f
-
-std::atomic<float> currentVehicleSpeedKmH(0.0f);
 
 volatile uint32_t encoderPulseCount = 0;
 volatile int64_t lastEncoderPulseUs = 0;
@@ -190,6 +269,7 @@ void vSpeedCalculationTask(void *pvParameters) {
         bridgeUpdateVehicleTelemetry(true, speedKmh, totalPulses);
     }
 }
+#endif
 #endif
 
 // ------------------------------------------------------------------
@@ -439,17 +519,116 @@ private:
     uint8_t  consecutiveErrors = 0;
     uint32_t lastFrameMs = 0;
     uint32_t recoveryCount = 0;
+    uint32_t consecutiveRecoveries = 0;
+    uint32_t nextRecoveryAllowedMs = 0;
 
-    float    filteredAngle = SERVO_MIN_ANGLE_DEG;
-    float    lastRawAngle = SERVO_MIN_ANGLE_DEG;
+    float    filteredHeight = 0.0f;
+    float    lastRawHeight = 0.0f;
     bool     hasFirstReading = false;
+
+    uint32_t currentStaleThresholdMs() const {
+        if (consecutiveRecoveries == 0) {
+            return TOF_STALE_MS;
+        }
+        uint32_t shift = (consecutiveRecoveries < 4U) ? consecutiveRecoveries : 4U;
+        uint32_t scaled = (uint32_t)TOF_STALE_MS << shift;
+        return (scaled > TOF_MAX_STALE_BACKOFF_MS) ? TOF_MAX_STALE_BACKOFF_MS : scaled;
+    }
+
+    uint8_t i2cReadReg16(uint16_t regAddr, uint8_t *buf, uint8_t len) {
+        Wire.beginTransmission(VL53L5CX_ADDR);
+        Wire.write((uint8_t)(regAddr >> 8));
+        Wire.write((uint8_t)(regAddr & 0xFF));
+        if (Wire.endTransmission(false) != 0) {
+            return 0;
+        }
+        uint8_t readCount = Wire.requestFrom((uint8_t)VL53L5CX_ADDR, len);
+        for (uint8_t i = 0; i < readCount && i < len; i++) {
+            buf[i] = (uint8_t)Wire.read();
+        }
+        return readCount;
+    }
+
+    uint8_t i2cWriteReg16Byte(uint16_t regAddr, uint8_t val) {
+        Wire.beginTransmission(VL53L5CX_ADDR);
+        Wire.write((uint8_t)(regAddr >> 8));
+        Wire.write((uint8_t)(regAddr & 0xFF));
+        Wire.write(val);
+        return Wire.endTransmission();
+    }
+
+    void logDiagnosticSnapshotLocked() {
+        uint8_t reg0[4] = {0, 0, 0, 0};
+        i2cReadReg16(0x0000, reg0, 4);
+
+        uint8_t id = 0, rev = 0, st06 = 0, pwr09 = 0;
+        i2cWriteReg16Byte(0x7FFF, 0x00);
+        i2cReadReg16(0x0000, &id, 1);
+        i2cReadReg16(0x0001, &rev, 1);
+        i2cReadReg16(0x0006, &st06, 1);
+        i2cReadReg16(0x0009, &pwr09, 1);
+        i2cWriteReg16Byte(0x7FFF, 0x02);
+
+        uint8_t stream = (sensor.Dev != nullptr) ? sensor.Dev->streamcount : 255;
+        serialPrintf(
+            "ToF diag: reg0=[%02X %02X %02X %02X] stream=%u id=0x%02X rev=0x%02X st06=0x%02X pwr09=0x%02X heap=%lu\n",
+            reg0[0], reg0[1], reg0[2], reg0[3], stream, id, rev, st06, pwr09,
+            (unsigned long)ESP.getFreeHeap());
+    }
+
+    bool initSensorNoLeak() {
+        if (sensor.VL53L5CX_i2c == nullptr) {
+            sensor.VL53L5CX_i2c = new SparkFun_VL53L5CX_IO();
+        }
+        if (sensor.Dev == nullptr) {
+            sensor.Dev = new VL53L5CX_Configuration();
+        }
+        if (sensor.VL53L5CX_i2c == nullptr || sensor.Dev == nullptr) {
+            serialPrintln("ToF: falha de alocacao de memoria.");
+            return false;
+        }
+
+        std::memset(sensor.Dev, 0, sizeof(VL53L5CX_Configuration));
+        sensor.Dev->platform.VL53L5CX_i2c = sensor.VL53L5CX_i2c;
+        sensor.Dev->platform.address = VL53L5CX_ADDR;
+
+        if (!sensor.VL53L5CX_i2c->begin(VL53L5CX_ADDR, Wire)) {
+            serialPrintln("ToF: FALHOU em Wire/I2C begin()");
+            return false;
+        }
+
+        sensor.VL53L5CX_i2c->setMaxPacketSize(TOF_I2C_MAX_PACKET_SIZE);
+
+        sensor.VL53L5CX_i2c->writeSingleByte(0x7FFF, 0x00);
+        uint8_t deviceId = sensor.VL53L5CX_i2c->readSingleByte(0x00);
+        uint8_t revisionId = sensor.VL53L5CX_i2c->readSingleByte(0x01);
+        sensor.VL53L5CX_i2c->writeSingleByte(0x7FFF, 0x02);
+
+        if ((revisionId != REVISION_ID) && (deviceId != DEVICE_ID)) {
+            serialPrintf("ToF: ID inesperado (id=0x%02X rev=0x%02X)\n", deviceId, revisionId);
+            return false;
+        }
+
+        uint32_t t0 = millis();
+        uint8_t res = vl53l5cx_init(sensor.Dev);
+        uint32_t elapsed = millis() - t0;
+        Wire.setClock(I2C_CLOCK_SPEED);
+        if (res != 0) {
+            serialPrintf("ToF: FALHOU em vl53l5cx_init() err=%u (%lu ms) -> I2C instavel ou alimentacao insuficiente\n",
+                         res, (unsigned long)elapsed);
+            return false;
+        }
+
+        serialPrintf("ToF: firmware carregado em %lu ms.\n", (unsigned long)elapsed);
+        return true;
+    }
 
     static bool isValidToFStatus(uint8_t status) {
         return status == 5 || status == 6 || status == 9 || status == 10;
     }
 
     static float robustMinDistance(float *vals, int count) {
-        if (count < TOF_MIN_ACTIVE_ZONES) return TOF_MAX_DIST_MM;
+        if (count <= 0) return TOF_MAX_DIST_MM;
 
         for (int i = 1; i < count; i++) {
             float key = vals[i];
@@ -461,14 +640,25 @@ private:
             vals[j + 1] = key;
         }
 
+        if (count >= 6) {
+            // Média aparada das zonas centrais (ex.: vals[2..13] para os 16 pontos),
+            // preservando a contribuição TOF_MAX_DIST_MM dos pontos ausentes e
+            // descartando 2 outliers baixos e 2 altos.
+            float sum = 0.0f;
+            int end = count - 2;
+            for (int i = 2; i < end; i++) {
+                sum += vals[i];
+            }
+            return sum / (float)(end - 2);
+        }
+
         if (count == 1) return vals[0];
 
-        int end = (count < 4) ? count : 4;
         float sum = 0.0f;
-        for (int i = 1; i < end; i++) {
+        for (int i = 1; i < count; i++) {
             sum += vals[i];
         }
-        return sum / (float)(end - 1);
+        return sum / (float)(count - 1);
     }
 
 #if ENABLE_RESULTS_PRINT
@@ -486,7 +676,7 @@ private:
         }
     }
 
-    void printMatrixDebug(float measuredDistMm, int validZones, float angle) {
+    void printMatrixDebug(float measuredDistMm, int validZones, float normHeight) {
         char buf[512];
         size_t pos = 0;
 
@@ -514,9 +704,13 @@ private:
         snprintf(speedStr, sizeof(speedStr), "OFF");
 #endif
 
+        ServoCalibrationState cal = bridgeGetServoCalibState();
+        float deg1 = lerpClampedAngle(cal.s1_min_deg, cal.s1_max_deg, normHeight);
+        float deg2 = lerpClampedAngle(cal.s2_min_deg, cal.s2_max_deg, normHeight);
+
         appendFmt(buf, sizeof(buf), pos,
-                  "Dist: %.0f mm (zonas: %d/16) | Angulo: %.1f deg%s | Vel: %s\n\n",
-                  measuredDistMm, validZones, angle,
+                  "Dist: %.0f mm (zonas: %d/16) | Angulo: %.1f deg | S2: %.1f deg%s | Vel: %s\n\n",
+                  measuredDistMm, validZones, deg1, deg2,
                   ENABLE_SERVO ? "" : " [SERVO OFF]", speedStr);
 
         serialPrintRaw(buf);
@@ -524,7 +718,12 @@ private:
 #endif
 
 public:
-    // Inicializa (ou reinicializa) o sensor. O upload de firmware leva ~1-3 s.
+    MatrixToFSensor() {
+        sensor.VL53L5CX_i2c = nullptr;
+        sensor.Dev = nullptr;
+    }
+
+    // Inicializa (ou reinicializa) o sensor sem vazar heap (~2,75 KB) a cada recover().
     // No setup() é chamado sem mutex; em recover() é chamado com o mutex em posse.
     bool begin() {
         initialized = false;
@@ -541,11 +740,9 @@ public:
         }
 
         serialPrintln("ToF: sensor.begin() (upload de firmware)...");
-        if (!sensor.begin(VL53L5CX_ADDR, Wire)) {
-            serialPrintln("ToF: FALHOU em sensor.begin() -> I2C instavel ou alimentacao insuficiente");
+        if (!initSensorNoLeak()) {
             return false;
         }
-        serialPrintln("ToF: firmware carregado.");
         Wire.setClock(I2C_CLOCK_SPEED);
 
         if (!sensor.setResolution(VL53L5CX_RESOLUTION_4X4)) {
@@ -567,15 +764,17 @@ public:
         return true;
     }
 
-    // true se nunca inicializou, houve erros demais ou o sensor parou de entregar frames
+    // true se nunca inicializou (respeitando backoff), houve erros demais ou o sensor parou de entregar frames
     bool needsRecovery() {
-        return !initialized ||
-               consecutiveErrors >= TOF_MAX_ERRORS ||
-               (millis() - lastFrameMs) > TOF_STALE_MS;
+        if (!initialized) {
+            return (int32_t)(millis() - nextRecoveryAllowedMs) >= 0;
+        }
+        return consecutiveErrors >= TOF_MAX_ERRORS ||
+               (millis() - lastFrameMs) > currentStaleThresholdMs();
     }
 
-    float getLastRawAngle() const { return lastRawAngle; }
-    float getFilteredAngle() const { return filteredAngle; }
+    float getLastRawHeight() const { return lastRawHeight; }
+    float getFilteredHeight() const { return filteredHeight; }
 
     void reportOfflineTelemetry() const {
         int16_t emptyZones[16];
@@ -588,9 +787,12 @@ public:
                                  TOF_MAX_DIST_MM, consecutiveErrors, recoveryCount, lastFrameMs);
     }
 
-    // Reinicia o módulo: libera o barramento, (opcional) reset por LPn e recarrega o firmware.
+    // Reinicia o módulo: registra diagnóstico, libera o barramento e recarrega o firmware com backoff.
     bool recover() {
         recoveryCount++;
+        if (consecutiveRecoveries < 10U) {
+            consecutiveRecoveries++;
+        }
         uint32_t staleMs = millis() - lastFrameMs;
         const char *reason = !initialized ? "nao inicializado"
             : (consecutiveErrors >= TOF_MAX_ERRORS ? "erros consecutivos I2C"
@@ -605,6 +807,10 @@ public:
             serialPrintf("ToF: recuperando modulo (#%lu) | motivo: %s (erros=%u, stale=%lu ms, ACK 0x29=%s)\n",
                          (unsigned long)recoveryCount, reason, consecutiveErrors,
                          (unsigned long)staleMs, ackBefore ? "OK" : "FALHOU");
+
+            if (ackBefore) {
+                logDiagnosticSnapshotLocked();
+            }
 
             i2cBusRecover(100000UL);
 
@@ -628,6 +834,16 @@ public:
 
         consecutiveErrors = 0;
         lastFrameMs = millis();  // dá tempo ao sensor antes de reavaliar
+        if (!ok) {
+            uint32_t shift = (consecutiveRecoveries < 3U) ? consecutiveRecoveries : 3U;
+            uint32_t failBackoffMs = 2000UL << shift;
+            if (failBackoffMs > TOF_MAX_STALE_BACKOFF_MS) {
+                failBackoffMs = TOF_MAX_STALE_BACKOFF_MS;
+            }
+            nextRecoveryAllowedMs = millis() + failBackoffMs;
+        } else {
+            nextRecoveryAllowedMs = 0;
+        }
 
         serialPrintln(ok ? "ToF: reiniciado com sucesso." : "ToF: falha ao reiniciar, vai tentar de novo.");
         bridgeEmitEvent(ok ? "info" : "error", "tof",
@@ -638,7 +854,10 @@ public:
         return ok;
     }
 
-    bool readAndCalculateAngle(float &outFilteredAngle, float &outRawAngle) {
+    bool readAndCalculateAngle(float &outFilteredHeight, float &outRawHeight) {
+        if (!initialized) {
+            return false;
+        }
         bool gotMutex = false;
         bool dataReady = false;
         bool readSuccess = false;
@@ -660,11 +879,13 @@ public:
         }
 
         consecutiveErrors = 0;
+        consecutiveRecoveries = 0;
+        nextRecoveryAllowedMs = 0;
         lastFrameMs = millis();
 
         int16_t zonesMm[16];
         uint8_t zonesStatus[16];
-        float validDists[16];
+        float zoneDists[16];
         int validCount = 0;
 
         for (int i = 0; i < 16; i++) {
@@ -674,36 +895,37 @@ public:
 
             if (!isValidToFStatus(status) || measurementData.nb_target_detected[i] == 0) {
                 zonesMm[i] = -1;
+                zoneDists[i] = TOF_MAX_DIST_MM;
                 continue;
             }
 
+            validCount++;
             zonesMm[i] = (distance < 0) ? 0 : (int16_t)distance;
 
             float d = (float)distance;
             if (d < TOF_MIN_DIST_MM) d = TOF_MIN_DIST_MM;
             if (d > TOF_MAX_DIST_MM) d = TOF_MAX_DIST_MM;
-            validDists[validCount++] = d;
+            zoneDists[i] = d;
         }
 
-        float measuredDistMm = robustMinDistance(validDists, validCount);
-        float t = (TOF_MAX_DIST_MM - measuredDistMm) / (TOF_MAX_DIST_MM - TOF_MIN_DIST_MM);
-        if (t < 0.0f) t = 0.0f;
-        if (t > 1.0f) t = 1.0f;
+        float measuredDistMm = robustMinDistance(zoneDists, 16);
+        float rawH = (measuredDistMm - TOF_MIN_DIST_MM) / (TOF_MAX_DIST_MM - TOF_MIN_DIST_MM);
+        if (rawH < 0.0f) rawH = 0.0f;
+        if (rawH > 1.0f) rawH = 1.0f;
         if (bridgeIsServoInverted()) {
-            t = 1.0f - t;
+            rawH = 1.0f - rawH;
         }
-        float rawAngle = SERVO_MIN_ANGLE_DEG + t * (SERVO_MAX_ANGLE_DEG - SERVO_MIN_ANGLE_DEG);
 
         if (!hasFirstReading) {
-            filteredAngle = rawAngle;
+            filteredHeight = rawH;
             hasFirstReading = true;
         } else {
-            filteredAngle = (SERVO_SMOOTH_ALPHA * rawAngle) + ((1.0f - SERVO_SMOOTH_ALPHA) * filteredAngle);
+            filteredHeight = (SERVO_SMOOTH_ALPHA * rawH) + ((1.0f - SERVO_SMOOTH_ALPHA) * filteredHeight);
         }
 
-        lastRawAngle = rawAngle;
-        outRawAngle = rawAngle;
-        outFilteredAngle = filteredAngle;
+        lastRawHeight = rawH;
+        outRawHeight = rawH;
+        outFilteredHeight = filteredHeight;
 
         bridgeUpdateTofTelemetry(true, zonesMm, zonesStatus, (uint8_t)validCount,
                                  measuredDistMm, consecutiveErrors, recoveryCount, lastFrameMs);
@@ -712,7 +934,7 @@ public:
         uint32_t nowMs = millis();
         if (nowMs - lastPrintMs >= SENSOR_PRINT_INTERVAL_MS) {
             lastPrintMs = nowMs;
-            printMatrixDebug(measuredDistMm, validCount, filteredAngle);
+            printMatrixDebug(measuredDistMm, validCount, filteredHeight);
         }
 #endif
 
@@ -755,6 +977,11 @@ private:
         outStored = clamped;
     }
 
+    void applyMotorAChannel(int speed) {
+        applyChannel(MOTOR_A_DIR_PIN, MOTOR_A_LEDC_CHANNEL, (MOTOR_A_INVERT_DIR != 0), speed, currentSpeedA);
+        g_tractionMotorPwm.store((int16_t)currentSpeedA);
+    }
+
 public:
     void begin() {
         pinMode(MOTOR_A_DIR_PIN, OUTPUT);
@@ -776,7 +1003,7 @@ public:
         if (MOTOR_A_KICK_MS > 0 && currentSpeedA == 0 && absSpd > 0 && absSpd < MOTOR_A_KICK_SPEED) {
             int kick = (clamped > 0) ? MOTOR_A_KICK_SPEED : -MOTOR_A_KICK_SPEED;
             kickActive = true;
-            applyChannel(MOTOR_A_DIR_PIN, MOTOR_A_LEDC_CHANNEL, (MOTOR_A_INVERT_DIR != 0), kick, currentSpeedA);
+            applyMotorAChannel(kick);
             bridgeUpdateMotorTelemetry(true, currentSpeedA, currentSpeedB, defaultSpeed,
                                        kickActive, getSteerHoldMs(), MOTOR_STEER_MAX_HOLD_MS,
                                        steerCutoff, g_activeRoutine);
@@ -785,7 +1012,7 @@ public:
             while (kickRemaining > 0) {
                 esp_task_wdt_reset();
                 if (g_estopRequested.load()) {
-                    applyChannel(MOTOR_A_DIR_PIN, MOTOR_A_LEDC_CHANNEL, (MOTOR_A_INVERT_DIR != 0), 0, currentSpeedA);
+                    applyMotorAChannel(0);
                     kickActive = false;
                     return;
                 }
@@ -795,13 +1022,13 @@ public:
             }
             esp_task_wdt_reset();
             if (g_estopRequested.load()) {
-                applyChannel(MOTOR_A_DIR_PIN, MOTOR_A_LEDC_CHANNEL, (MOTOR_A_INVERT_DIR != 0), 0, currentSpeedA);
+                applyMotorAChannel(0);
                 kickActive = false;
                 return;
             }
             kickActive = false;
         }
-        applyChannel(MOTOR_A_DIR_PIN, MOTOR_A_LEDC_CHANNEL, (MOTOR_A_INVERT_DIR != 0), clamped, currentSpeedA);
+        applyMotorAChannel(clamped);
     }
 
     void setMotorB(int speed) {
@@ -905,8 +1132,7 @@ MatrixToFSensor tofSensor;
 
 void vSensorTask(void *pvParameters) {
     esp_task_wdt_add(NULL);
-    float targetAngle = SERVO_MIN_ANGLE_DEG;
-    float rawAngle = SERVO_MIN_ANGLE_DEG;
+    ServoAutoTarget autoTarget{0.0f, 0.0f};
 
     for (;;) {
         esp_task_wdt_reset();
@@ -917,16 +1143,16 @@ void vSensorTask(void *pvParameters) {
             bool ok = tofSensor.recover();
             esp_task_wdt_reset();
             if (!ok) {
-                vTaskDelay(pdMS_TO_TICKS(1000));  // espera antes de nova tentativa
+                vTaskDelay(pdMS_TO_TICKS(100));  // backoff gerenciado em needsRecovery() sem bloquear o WDT
             }
             continue;
         }
 
-        if (tofSensor.readAndCalculateAngle(targetAngle, rawAngle)) {
-            g_lastTofRawAngle.store(rawAngle);
+        if (tofSensor.readAndCalculateAngle(autoTarget.normHeight, autoTarget.rawNormHeight)) {
+            g_lastTofRawHeight.store(autoTarget.rawNormHeight);
 #if ENABLE_SERVO
-            if (!bridgeIsServoManual()) {
-                xQueueOverwrite(angleQueue, &targetAngle);
+            if (!bridgeIsServoManual() && !bridgeIsServoCalibActive()) {
+                xQueueOverwrite(angleQueue, &autoTarget);
             }
 #endif
         }
@@ -939,26 +1165,35 @@ void vServoTask(void *pvParameters) {
     esp_task_wdt_add(NULL);
 
 #if ENABLE_RESULTS_PRINT
-    float lastLoggedAngle = -999.0f;
+    float lastLoggedDeg1 = -999.0f;
+    float lastLoggedDeg2 = -999.0f;
 #endif
-    float receivedAngle;
-    float lastAppliedAngle = 90.0f;
-    float lastRawTarget = 90.0f;
-    bool lastAppliedMirror = bridgeIsServoMirror();
+    ServoAutoTarget receivedTarget{0.0f, 0.0f};
+    ServoCalibrationState initCal = bridgeGetServoCalibState();
+    float lastAppliedDeg1 = initCal.s1_min_deg;
+    float lastAppliedDeg2 = initCal.s2_min_deg;
+    float lastRawTarget1 = initCal.s1_min_deg;
+    float lastRawTarget2 = initCal.s2_min_deg;
+    float lastNormH = 0.0f;
+    float lastRawNormH = 0.0f;
     bool hasApplied = false;
     bool prevInitialized = servoCtrl.isInitialized();
 
-    auto publishDualServo = [](bool manualMode, bool mirror, float rawTarget, float deg1, uint16_t lockoutMs) {
+    auto publishDualServo = [](bool manualMode, bool mirror,
+                               float rawTarget1, float deg1,
+                               float rawTarget2, float deg2,
+                               uint16_t lockoutMs) {
         if (deg1 < 0.0f) deg1 = 0.0f;
         if (deg1 > 180.0f) deg1 = 180.0f;
-        float deg2 = computeServo2Angle(deg1, mirror);
+        if (deg2 < 0.0f) deg2 = 0.0f;
+        if (deg2 > 180.0f) deg2 = 180.0f;
         uint16_t pulseUs1 = servoCtrl.angleToPulseUsPublic(deg1);
         uint16_t ticks1   = servoCtrl.usToTicksPublic(pulseUs1);
         uint16_t pulseUs2 = servoCtrl.angleToPulseUsPublic(deg2);
         uint16_t ticks2   = servoCtrl.usToTicksPublic(pulseUs2);
         bridgeUpdateServoTelemetry(true, servoCtrl.isInitialized(), manualMode, mirror,
-                                   rawTarget, deg1, pulseUs1, ticks1,
-                                   deg2, pulseUs2, ticks2, lockoutMs);
+                                   rawTarget1, deg1, pulseUs1, ticks1,
+                                   rawTarget2, deg2, pulseUs2, ticks2, lockoutMs);
     };
 
     for (;;) {
@@ -971,41 +1206,82 @@ void vServoTask(void *pvParameters) {
         bool reconnected = (!prevInitialized && nowInitialized);
         bool mirror = bridgeIsServoMirror();
 
-        if (bridgeIsServoManual()) {
-            float manualDeg = bridgeGetServoManualAngle();
-            if (manualDeg < 0.0f) manualDeg = 0.0f;
-            if (manualDeg > 180.0f) manualDeg = 180.0f;
+#if ENABLE_SERVO_CALIBRATION
+        if (bridgeIsServoCalibActive()) {
+            ServoCalibrationState cal = bridgeGetServoCalibState();
+            float deg1 = lastAppliedDeg1;
+            float deg2 = lastAppliedDeg2;
+            if (cal.step == ServoCalibStep::S1_MAX || cal.step == ServoCalibStep::S1_MIN) {
+                deg1 = cal.live_angle_deg;
+            } else if (cal.step == ServoCalibStep::S2_MAX || cal.step == ServoCalibStep::S2_MIN) {
+                deg2 = cal.live_angle_deg;
+            }
 
-            if (!hasApplied || reconnected || fabsf(manualDeg - lastAppliedAngle) >= 0.2f ||
-                mirror != lastAppliedMirror) {
+            if (!hasApplied || reconnected ||
+                fabsf(deg1 - lastAppliedDeg1) >= 0.2f ||
+                fabsf(deg2 - lastAppliedDeg2) >= 0.2f) {
                 bool mutexTimeout = false;
-                float angle2 = computeServo2Angle(manualDeg, mirror);
-                if (servoCtrl.setAngles(TARGET_SERVO_CHANNEL, manualDeg,
-                                        TARGET_SERVO_CHANNEL_2, angle2, mutexTimeout)) {
-                    lastAppliedAngle = manualDeg;
-                    lastAppliedMirror = mirror;
+                if (servoCtrl.setAngles(TARGET_SERVO_CHANNEL, deg1,
+                                        TARGET_SERVO_CHANNEL_2, deg2, mutexTimeout)) {
+                    lastAppliedDeg1 = deg1;
+                    lastAppliedDeg2 = deg2;
                     hasApplied = true;
                 }
             }
 
-            lastRawTarget = manualDeg;
-            publishDualServo(true, mirror, manualDeg, manualDeg, SERVO_FIXED_DELAY_MS);
+            lastRawTarget1 = deg1;
+            lastRawTarget2 = deg2;
+            publishDualServo(true, mirror, lastRawTarget1, deg1, lastRawTarget2, deg2, SERVO_FIXED_DELAY_MS);
+            prevInitialized = servoCtrl.isInitialized();
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+#endif
+
+        if (bridgeIsServoManual()) {
+            float manualDeg1 = bridgeGetServoManualAngle();
+            float manualDeg2 = bridgeGetServo2ManualAngle();
+            if (manualDeg1 < 0.0f) manualDeg1 = 0.0f;
+            if (manualDeg1 > 180.0f) manualDeg1 = 180.0f;
+            if (manualDeg2 < 0.0f) manualDeg2 = 0.0f;
+            if (manualDeg2 > 180.0f) manualDeg2 = 180.0f;
+
+            if (!hasApplied || reconnected ||
+                fabsf(manualDeg1 - lastAppliedDeg1) >= 0.2f ||
+                fabsf(manualDeg2 - lastAppliedDeg2) >= 0.2f) {
+                bool mutexTimeout = false;
+                if (servoCtrl.setAngles(TARGET_SERVO_CHANNEL, manualDeg1,
+                                        TARGET_SERVO_CHANNEL_2, manualDeg2, mutexTimeout)) {
+                    lastAppliedDeg1 = manualDeg1;
+                    lastAppliedDeg2 = manualDeg2;
+                    hasApplied = true;
+                }
+            }
+
+            lastRawTarget1 = manualDeg1;
+            lastRawTarget2 = manualDeg2;
+            publishDualServo(true, mirror, lastRawTarget1, manualDeg1, lastRawTarget2, manualDeg2, SERVO_FIXED_DELAY_MS);
             prevInitialized = servoCtrl.isInitialized();
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
 
-        if (xQueueReceive(angleQueue, &receivedAngle, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (xQueueReceive(angleQueue, &receivedTarget, pdMS_TO_TICKS(100)) == pdTRUE) {
+            ServoCalibrationState cal = bridgeGetServoCalibState();
+            float deg1 = lerpClampedAngle(cal.s1_min_deg, cal.s1_max_deg, receivedTarget.normHeight);
+            float deg2 = lerpClampedAngle(cal.s2_min_deg, cal.s2_max_deg, receivedTarget.normHeight);
             bool mutexTimeout = false;
-            float angle2 = computeServo2Angle(receivedAngle, mirror);
-            bool ok = servoCtrl.setAngles(TARGET_SERVO_CHANNEL, receivedAngle,
-                                          TARGET_SERVO_CHANNEL_2, angle2, mutexTimeout);
+            bool ok = servoCtrl.setAngles(TARGET_SERVO_CHANNEL, deg1,
+                                          TARGET_SERVO_CHANNEL_2, deg2, mutexTimeout);
 
             if (ok) {
-                lastAppliedAngle = receivedAngle;
-                lastAppliedMirror = mirror;
+                lastNormH = receivedTarget.normHeight;
+                lastRawNormH = receivedTarget.rawNormHeight;
+                lastAppliedDeg1 = deg1;
+                lastAppliedDeg2 = deg2;
                 hasApplied = true;
-                lastRawTarget = g_lastTofRawAngle.load();
+                lastRawTarget1 = lerpClampedAngle(cal.s1_min_deg, cal.s1_max_deg, lastRawNormH);
+                lastRawTarget2 = lerpClampedAngle(cal.s2_min_deg, cal.s2_max_deg, lastRawNormH);
 
 #if ENABLE_SPEED_CALC
                 float speed = currentVehicleSpeedKmH.load();
@@ -1014,49 +1290,302 @@ void vServoTask(void *pvParameters) {
                 if (delayMs > 500) delayMs = 500;
 
 #if ENABLE_RESULTS_PRINT
-                if (fabsf(receivedAngle - lastLoggedAngle) >= 1.0f) {
-                    lastLoggedAngle = receivedAngle;
+                if (fabsf(deg1 - lastLoggedDeg1) >= 1.0f || fabsf(deg2 - lastLoggedDeg2) >= 1.0f) {
+                    lastLoggedDeg1 = deg1;
+                    lastLoggedDeg2 = deg2;
                     serialPrintf("Target: %.1f deg | S2: %.1f deg | Speed: %.1f km/h | Lockout: %d ms\n",
-                                 receivedAngle, angle2, speed, delayMs);
+                                 deg1, deg2, speed, delayMs);
                 }
 #endif
 #else
                 int delayMs = SERVO_FIXED_DELAY_MS;
 #if ENABLE_RESULTS_PRINT
-                if (fabsf(receivedAngle - lastLoggedAngle) >= 1.0f) {
-                    lastLoggedAngle = receivedAngle;
+                if (fabsf(deg1 - lastLoggedDeg1) >= 1.0f || fabsf(deg2 - lastLoggedDeg2) >= 1.0f) {
+                    lastLoggedDeg1 = deg1;
+                    lastLoggedDeg2 = deg2;
                     serialPrintf("Target: %.1f deg | S2: %.1f deg | Speed: OFF | Delay: %d ms\n",
-                                 receivedAngle, angle2, delayMs);
+                                 deg1, deg2, delayMs);
                 }
 #endif
 #endif
 
-                publishDualServo(false, mirror, lastRawTarget, receivedAngle, (uint16_t)delayMs);
+                publishDualServo(false, mirror, lastRawTarget1, deg1, lastRawTarget2, deg2, (uint16_t)delayMs);
                 prevInitialized = servoCtrl.isInitialized();
                 vTaskDelay(pdMS_TO_TICKS(delayMs));
             } else if (mutexTimeout) {
-                // Reenfileira apenas se a fila ainda estiver vazia (não sobrescreve ângulo mais novo)
-                xQueueSend(angleQueue, &receivedAngle, 0);
+                // Reenfileira apenas se a fila ainda estiver vazia (não sobrescreve alvo mais novo)
+                xQueueSend(angleQueue, &receivedTarget, 0);
                 serialPrintln("ServoTask: barramento I2C ocupado, adiando comando.");
                 prevInitialized = servoCtrl.isInitialized();
                 vTaskDelay(pdMS_TO_TICKS(50));
             } else {
-                lastRawTarget = g_lastTofRawAngle.load();
-                publishDualServo(false, lastAppliedMirror, lastRawTarget, lastAppliedAngle, SERVO_FIXED_DELAY_MS);
+                lastRawNormH = g_lastTofRawHeight.load();
+                lastRawTarget1 = lerpClampedAngle(cal.s1_min_deg, cal.s1_max_deg, lastRawNormH);
+                lastRawTarget2 = lerpClampedAngle(cal.s2_min_deg, cal.s2_max_deg, lastRawNormH);
+                publishDualServo(false, mirror, lastRawTarget1, lastAppliedDeg1, lastRawTarget2, lastAppliedDeg2, SERVO_FIXED_DELAY_MS);
                 prevInitialized = servoCtrl.isInitialized();
             }
         } else {
-            if (hasApplied && (reconnected || mirror != lastAppliedMirror)) {
+            ServoCalibrationState cal = bridgeGetServoCalibState();
+            float targetDeg1 = lerpClampedAngle(cal.s1_min_deg, cal.s1_max_deg, lastNormH);
+            float targetDeg2 = lerpClampedAngle(cal.s2_min_deg, cal.s2_max_deg, lastNormH);
+            if (!hasApplied || reconnected ||
+                fabsf(targetDeg1 - lastAppliedDeg1) >= 0.2f ||
+                fabsf(targetDeg2 - lastAppliedDeg2) >= 0.2f) {
                 bool mutexTimeout = false;
-                float angle2 = computeServo2Angle(lastAppliedAngle, mirror);
-                if (servoCtrl.setAngles(TARGET_SERVO_CHANNEL, lastAppliedAngle,
-                                        TARGET_SERVO_CHANNEL_2, angle2, mutexTimeout)) {
-                    lastAppliedMirror = mirror;
+                if (servoCtrl.setAngles(TARGET_SERVO_CHANNEL, targetDeg1,
+                                        TARGET_SERVO_CHANNEL_2, targetDeg2, mutexTimeout)) {
+                    lastAppliedDeg1 = targetDeg1;
+                    lastAppliedDeg2 = targetDeg2;
+                    hasApplied = true;
                 }
             }
-            publishDualServo(false, mirror, lastRawTarget, lastAppliedAngle, SERVO_FIXED_DELAY_MS);
+            lastRawTarget1 = lerpClampedAngle(cal.s1_min_deg, cal.s1_max_deg, lastRawNormH);
+            lastRawTarget2 = lerpClampedAngle(cal.s2_min_deg, cal.s2_max_deg, lastRawNormH);
+            publishDualServo(false, mirror, lastRawTarget1, lastAppliedDeg1, lastRawTarget2, lastAppliedDeg2, SERVO_FIXED_DELAY_MS);
             prevInitialized = servoCtrl.isInitialized();
         }
+    }
+}
+#endif
+
+// ------------------------------------------------------------------
+// Serviço de Calibração dos Servos via Serial
+// ------------------------------------------------------------------
+#if ENABLE_SERVO_CALIBRATION
+static void printCalibStatus() {
+    ServoCalibrationState cal = bridgeGetServoCalibState();
+    serialPrintf("[Calib] Status: habilitado=%s | calibrado=%s | ativo=%s (%s) | S1=[min:%.1f max:%.1f] | S2=[min:%.1f max:%.1f]\n",
+                 cal.enabled ? "SIM" : "NAO",
+                 cal.calibrated ? "SIM" : "PADRAO",
+                 cal.active ? "SIM" : "NAO",
+                 bridgeCalibStepToStr(cal.step),
+                 cal.s1_min_deg, cal.s1_max_deg,
+                 cal.s2_min_deg, cal.s2_max_deg);
+}
+
+static void printCalibPrompt() {
+    ServoCalibrationState cal = bridgeGetServoCalibState();
+    switch (cal.step) {
+        case ServoCalibStep::S1_MAX:
+            serialPrintf("[Calib 1/4] Servo 1 (CH0) - ALTURA MAXIMA | Atual: %.1f deg | Envie um angulo (0..180) ate atingir a altura maxima e digite 'ok' (ou 'cancel').\n",
+                         cal.live_angle_deg);
+            break;
+        case ServoCalibStep::S1_MIN:
+            serialPrintf("[Calib 2/4] Servo 1 (CH0) - ALTURA MINIMA | Atual: %.1f deg | Envie um angulo (0..180) ate atingir a altura minima e digite 'ok' (ou 'cancel').\n",
+                         cal.live_angle_deg);
+            break;
+        case ServoCalibStep::S2_MAX:
+            serialPrintf("[Calib 3/4] Servo 2 (CH1) - ALTURA MAXIMA | Atual: %.1f deg | Envie um angulo (0..180) ate atingir a altura maxima e digite 'ok' (ou 'cancel').\n",
+                         cal.live_angle_deg);
+            break;
+        case ServoCalibStep::S2_MIN:
+            serialPrintf("[Calib 4/4] Servo 2 (CH1) - ALTURA MINIMA | Atual: %.1f deg | Envie um angulo (0..180) ate atingir a altura minima e digite 'ok' para salvar (ou 'cancel').\n",
+                         cal.live_angle_deg);
+            break;
+        case ServoCalibStep::IDLE:
+        default:
+            printCalibStatus();
+            break;
+    }
+}
+#endif
+
+static bool parseFiniteAngleToken(const char *str, float &outAngle) {
+    if (str == nullptr) return false;
+    while (*str != '\0' && isspace((unsigned char)*str)) {
+        str++;
+    }
+    if (*str == '\0') return false;
+    char *endPtr = nullptr;
+    float val = strtof(str, &endPtr);
+    if (endPtr == str) return false;
+    while (*endPtr != '\0') {
+        if (!isspace((unsigned char)*endPtr)) return false;
+        endPtr++;
+    }
+    if (!std::isfinite(val)) return false;
+    if (val < 0.0f) val = 0.0f;
+    if (val > 180.0f) val = 180.0f;
+    outAngle = val;
+    return true;
+}
+
+static bool handleServoCalibSerialCommand(const char *line) {
+    if (line == nullptr) return false;
+
+    char buf[64];
+    std::strncpy(buf, line, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+
+    char *p = buf;
+    while (*p != '\0' && isspace((unsigned char)*p)) p++;
+    size_t len = strlen(p);
+    while (len > 0 && isspace((unsigned char)p[len - 1])) {
+        p[--len] = '\0';
+    }
+    if (len == 0) return false;
+
+    char lower[64];
+    for (size_t i = 0; i <= len; i++) {
+        lower[i] = (char)tolower((unsigned char)p[i]);
+    }
+
+    const bool isCalPrefix = (strcmp(lower, "cal") == 0 || strncmp(lower, "cal ", 4) == 0);
+    const bool active = bridgeIsServoCalibActive();
+
+    if (!isCalPrefix && !active) {
+        return false;
+    }
+
+    if (!isCalPrefix && active) {
+        // Deixa comandos de parada/emergência dos motores intactos durante a calibração
+        if (strcmp(lower, "x") == 0 || strcmp(lower, "stop") == 0) {
+            return false;
+        }
+        float bareAngle = 0.0f;
+        if (parseFiniteAngleToken(p, bareAngle)) {
+            if (bridgeServoCalibSetAngle(bareAngle)) {
+                serialPrintf("[Calib] Angulo aplicado: %.1f deg (digite 'ok' para confirmar ou outro valor).\n", bareAngle);
+            }
+            return true;
+        }
+        if (strcmp(lower, "ok") != 0 && strcmp(lower, "cancel") != 0 && strcmp(lower, "status") != 0) {
+            return false;
+        }
+    }
+
+#if !ENABLE_SERVO_CALIBRATION
+    (void)active;
+    serialPrintln("[Calib] Servico de calibracao DESATIVADO (ENABLE_SERVO_CALIBRATION=0).");
+    return true;
+#else
+    const char *sub = isCalPrefix ? (lower + (len > 3 ? 4 : 3)) : lower;
+    while (*sub != '\0' && isspace((unsigned char)*sub)) sub++;
+
+    if (*sub == '\0' || strcmp(sub, "start") == 0) {
+        TelemetrySnapshot snap = bridgeGetTelemetry();
+        if (bridgeServoCalibStart(snap.servo_current_deg, snap.servo2_current_deg)) {
+            serialPrintln("[Calib] Calibracao guiada iniciada.");
+            bridgeEmitEvent("info", "servo", "Calibracao guiada iniciada via Serial.");
+            printCalibPrompt();
+        } else {
+            serialPrintln("[Calib] Nao foi possivel iniciar a calibracao.");
+        }
+        return true;
+    }
+
+    if (strcmp(sub, "status") == 0) {
+        printCalibStatus();
+        return true;
+    }
+
+    if (strcmp(sub, "ok") == 0) {
+        bool completed = false;
+        if (!bridgeServoCalibConfirm(true, completed)) {
+            serialPrintln("[Calib] Nenhuma calibracao em andamento. Digite 'cal' para iniciar.");
+            return true;
+        }
+        if (completed) {
+            ServoCalibrationState cal = bridgeGetServoCalibState();
+            serialPrintf("[Calib] Concluida e salva na NVS! S1=[min:%.1f max:%.1f] | S2=[min:%.1f max:%.1f]\n",
+                         cal.s1_min_deg, cal.s1_max_deg, cal.s2_min_deg, cal.s2_max_deg);
+            bridgeEmitEvent("info", "servo", "Calibracao concluida via Serial e salva na NVS.");
+        } else {
+            printCalibPrompt();
+        }
+        return true;
+    }
+
+    if (strcmp(sub, "cancel") == 0) {
+        if (bridgeServoCalibCancel()) {
+            serialPrintln("[Calib] Calibracao cancelada.");
+            bridgeEmitEvent("warn", "servo", "Calibracao cancelada via Serial.");
+        } else {
+            serialPrintln("[Calib] Nenhuma calibracao ativa para cancelar.");
+        }
+        return true;
+    }
+
+    if (strcmp(sub, "reset") == 0) {
+        if (bridgeServoCalibReset(true)) {
+            serialPrintln("[Calib] Valores padrao restaurados e salvos na NVS.");
+            bridgeEmitEvent("info", "servo", "Calibracao restaurada para o padrao via Serial.");
+            printCalibStatus();
+        }
+        return true;
+    }
+
+    float argAngle = 0.0f;
+    if (parseFiniteAngleToken(sub, argAngle)) {
+        if (!bridgeIsServoCalibActive()) {
+            serialPrintln("[Calib] Nenhuma calibracao ativa. Digite 'cal' primeiro.");
+        } else if (bridgeServoCalibSetAngle(argAngle)) {
+            serialPrintf("[Calib] Angulo aplicado: %.1f deg (digite 'ok' para confirmar).\n", argAngle);
+        }
+        return true;
+    }
+
+    serialPrintln("[Calib] Uso: cal | cal <0..180> | cal ok | cal cancel | cal reset | cal status");
+    return true;
+#endif
+}
+
+static void pollSerialInputLines(char *lineBuf, size_t bufSize, size_t &lineLen, bool allowMotorCmds) {
+    while (Serial.available() > 0) {
+        int ch = Serial.read();
+        if (ch < 0) break;
+
+        if (ch == '\r' || ch == '\n') {
+            if (lineLen > 0) {
+                lineBuf[lineLen] = '\0';
+                char *trimmed = lineBuf;
+                while (*trimmed != '\0' && isspace((unsigned char)*trimmed)) {
+                    trimmed++;
+                }
+                size_t trimmedLen = strlen(trimmed);
+                while (trimmedLen > 0 && isspace((unsigned char)trimmed[trimmedLen - 1])) {
+                    trimmed[--trimmedLen] = '\0';
+                }
+
+                if (trimmedLen > 0) {
+                    if (trimmed[0] == '{') {
+                        webServerHandleSerialJsonLine(trimmed);
+                    } else if (strcasecmp(trimmed, "json on") == 0) {
+                        bridgeSetSerialStreamEnabled(true);
+                        serialPrintln("[Serial] Stream JSON ativado (7.5 Hz, timeout 6 s sem ping).");
+                    } else if (strcasecmp(trimmed, "json off") == 0) {
+                        bridgeSetSerialStreamEnabled(false);
+                        serialPrintln("[Serial] Stream JSON desativado.");
+                    } else if (!handleServoCalibSerialCommand(trimmed) && allowMotorCmds) {
+#if ENABLE_MOTORS
+                        extern void handleMotorCommand(const char *line);
+                        handleMotorCommand(trimmed);
+#endif
+                    }
+                }
+                lineLen = 0;
+            }
+        } else if (ch == '\b' || ch == 127) {
+            if (lineLen > 0) lineLen--;
+        } else if (lineLen < bufSize - 1) {
+            lineBuf[lineLen++] = (char)ch;
+        }
+    }
+}
+
+#if !ENABLE_MOTORS && ENABLE_SERVO_CALIBRATION
+void vCalibSerialTask(void *pvParameters) {
+    (void)pvParameters;
+    esp_task_wdt_add(NULL);
+    serialPrintln("Calibracao Serial ativa: digite 'cal' para calibrar os servos.");
+
+    char lineBuf[256];
+    size_t lineLen = 0;
+    for (;;) {
+        esp_task_wdt_reset();
+        pollSerialInputLines(lineBuf, sizeof(lineBuf), lineLen, false);
+        vTaskDelay(pdMS_TO_TICKS(30));
     }
 }
 #endif
@@ -1094,6 +1623,9 @@ void printMotorHelp() {
         "  m <A> <B>      -> Controlar Motor A e B (-255..255)\n"
         "  t | test [spd] -> Rotina completa (tracao spd=100, direcao 255)\n"
         "  tr | rodas [spd]-> Teste apenas das rodas dianteiras (Motor B, padrao 255)\n"
+#if ENABLE_SERVO_CALIBRATION
+        "  cal [cmd]      -> Calibrar servos (cal | cal <0..180> | ok | cancel | reset | status)\n"
+#endif
         "  p              -> Status atual dos motores\n"
         "  h | ?          -> Mostrar esta ajuda\n"
         "----------------------------------------------------------\n"
@@ -1399,7 +1931,7 @@ void vMotorControlTask(void *pvParameters) {
     esp_task_wdt_add(NULL);
     printMotorHelp();
 
-    char lineBuf[64];
+    char lineBuf[256];
     size_t lineLen = 0;
 
     for (;;) {
@@ -1419,22 +1951,7 @@ void vMotorControlTask(void *pvParameters) {
 
         motorCtrl.checkSteeringTimeout();
 
-        while (Serial.available() > 0) {
-            int ch = Serial.read();
-            if (ch < 0) break;
-
-            if (ch == '\r' || ch == '\n') {
-                if (lineLen > 0) {
-                    lineBuf[lineLen] = '\0';
-                    handleMotorCommand(lineBuf);
-                    lineLen = 0;
-                }
-            } else if (ch == '\b' || ch == 127) {
-                if (lineLen > 0) lineLen--;
-            } else if (lineLen < sizeof(lineBuf) - 1) {
-                lineBuf[lineLen++] = (char)ch;
-            }
-        }
+        pollSerialInputLines(lineBuf, sizeof(lineBuf), lineLen, true);
 
         MotorCmd cmd;
         while (!g_estopRequested.load() && bridgeReceiveMotorCmd(cmd, 0)) {
@@ -1475,6 +1992,8 @@ void vMotorControlTask(void *pvParameters) {
 // Setup
 // ------------------------------------------------------------------
 void setup() {
+    Serial.setRxBufferSize(1024);
+    Serial.setTxBufferSize(2048);
     Serial.begin(115200);
     delay(500);
 
@@ -1489,15 +2008,15 @@ void setup() {
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, 100000UL);
 
     i2cMutex = xSemaphoreCreateMutex();
-    serialMutex = xSemaphoreCreateMutex();
-    angleQueue = xQueueCreate(1, sizeof(float));
-    if (i2cMutex == NULL || serialMutex == NULL || angleQueue == NULL) {
+    angleQueue = xQueueCreate(1, sizeof(ServoAutoTarget));
+    if (i2cMutex == NULL || angleQueue == NULL) {
         Serial.println("Erro na criacao dos primitivos FreeRTOS. Reiniciando...");
         delay(2000);
         ESP.restart();
     }
 
     bridgeInit();
+    bridgeSetServoCalibEnabled(ENABLE_SERVO_CALIBRATION != 0);
     SystemConfig cfg = bridgeGetConfig();
 
     i2cScan();  // deve listar 0x29 (ToF) e 0x40 (PCA9685)
@@ -1541,24 +2060,33 @@ void setup() {
         serialPrintln("Aviso: PCA9685 nao respondeu no boot; ServoTask continuara tentando.");
     }
     {
-        float initAngle1 = cfg.servo_manual_mode ? cfg.servo_manual_angle_deg : SERVO_MIN_ANGLE_DEG;
+        float initAngle1 = cfg.servo_manual_mode ? cfg.servo_manual_angle_deg : cfg.servo1_min_deg;
+        float initAngle2 = cfg.servo_manual_mode ? cfg.servo2_manual_angle_deg : cfg.servo2_min_deg;
         if (initAngle1 < 0.0f) initAngle1 = 0.0f;
         if (initAngle1 > 180.0f) initAngle1 = 180.0f;
-        float initAngle2 = computeServo2Angle(initAngle1, cfg.servo_mirror);
+        if (initAngle2 < 0.0f) initAngle2 = 0.0f;
+        if (initAngle2 > 180.0f) initAngle2 = 180.0f;
         uint16_t initUs1 = servoCtrl.angleToPulseUsPublic(initAngle1);
         uint16_t initTicks1 = servoCtrl.usToTicksPublic(initUs1);
         uint16_t initUs2 = servoCtrl.angleToPulseUsPublic(initAngle2);
         uint16_t initTicks2 = servoCtrl.usToTicksPublic(initUs2);
         bridgeUpdateServoTelemetry(true, servoOk, cfg.servo_manual_mode, cfg.servo_mirror,
                                    initAngle1, initAngle1, initUs1, initTicks1,
-                                   initAngle2, initUs2, initTicks2,
+                                   initAngle2, initAngle2, initUs2, initTicks2,
                                    SERVO_FIXED_DELAY_MS);
     }
 #else
     serialPrintln("Controle do servo DESATIVADO temporariamente (ENABLE_SERVO=0).");
     bridgeUpdateServoTelemetry(false, false, false, cfg.servo_mirror,
                                90.0f, 90.0f, 1500, 307,
-                               90.0f, 1500, 307, SERVO_FIXED_DELAY_MS);
+                               90.0f, 90.0f, 1500, 307, SERVO_FIXED_DELAY_MS);
+#endif
+
+#if ENABLE_SERVO_CALIBRATION
+    serialPrintf("Servico de calibracao dos servos ATIVO (ENABLE_SERVO_CALIBRATION=1 | %s).\n",
+                 cfg.servo_calibrated ? "calibrado na NVS" : "usando padrao");
+#else
+    serialPrintln("Servico de calibracao dos servos DESATIVADO (ENABLE_SERVO_CALIBRATION=0).");
 #endif
 
 #if !ENABLE_RESULTS_PRINT
@@ -1576,9 +2104,15 @@ void setup() {
 #endif
 
 #if ENABLE_SPEED_CALC
+#if SPEED_CALC_SOURCE == SPEED_CALC_SOURCE_MOTOR
+    bridgeUpdateVehicleTelemetry(true, 0.0f, 0);
+    serialPrintln("Calculo de velocidade ATIVADO (estimativa por aceleracao do Motor A).");
+#else
     pinMode(ENCODER_PIN, INPUT);  // pull-up externo no GPIO34
     attachInterrupt(digitalPinToInterrupt(ENCODER_PIN), encoderISR, RISING);
     bridgeUpdateVehicleTelemetry(true, 0.0f, 0);
+    serialPrintln("Calculo de velocidade ATIVADO (encoder GPIO34).");
+#endif
 #else
     serialPrintln("Calculo de velocidade DESATIVADO (ENABLE_SPEED_CALC=0).");
     bridgeUpdateVehicleTelemetry(false, 0.0f, 0);
@@ -1591,6 +2125,8 @@ void setup() {
 #endif
 #if ENABLE_MOTORS
     xTaskCreatePinnedToCore(vMotorControlTask, "MotorControlTask", MOTOR_TASK_STACK_BYTES, NULL, 1, NULL, 1);
+#elif ENABLE_SERVO_CALIBRATION
+    xTaskCreatePinnedToCore(vCalibSerialTask, "CalibSerialTask", 4096, NULL, 1, NULL, 1);
 #endif
     xTaskCreatePinnedToCore(vSensorTask, "SensorTask", 8192, NULL, 1, NULL, 1);
 #if ENABLE_SPEED_CALC

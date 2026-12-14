@@ -53,17 +53,17 @@
         <select id="select-sim-scenario" class="control-select">
           <option value="wave">Onda Automática (C0↔C3)</option>
           <option value="manual">Obstáculo Manual (X/Y/Dist)</option>
-          <option value="noise">Ruído 1 Pixel (Filtro &lt;2 Zonas)</option>
-          <option value="clear">Caminho Livre (&gt;220 mm)</option>
+          <option value="noise">Ruído 1 Pixel (Filtro 2 Outliers)</option>
+          <option value="clear">Caminho Livre (&gt;50 mm)</option>
         </select>
       </div>
 
       <div class="sim-field">
         <div class="field-head">
           <label for="slider-sim-dist" class="field-label">Distância Simulada</label>
-          <span id="val-sim-dist" class="field-val mono">110 mm</span>
+          <span id="val-sim-dist" class="field-val mono">25 mm</span>
         </div>
-        <input id="slider-sim-dist" type="range" min="0" max="400" value="110" class="range-input" />
+        <input id="slider-sim-dist" type="range" min="0" max="100" value="25" class="range-input" />
       </div>
 
       <div class="sim-field sim-field-compact">
@@ -241,8 +241,8 @@
 
       <div class="meter-block">
         <div class="meter-head">
-          <span class="meter-name">Proximidade na Faixa Ativa (0–220 mm)</span>
-          <span class="meter-sub mono">Limite: 220 mm</span>
+          <span class="meter-name">Proximidade na Faixa Ativa (0–50 mm)</span>
+          <span class="meter-sub mono">Solo: 25 mm • Limite: 50 mm</span>
         </div>
         <div class="linear-track">
           <div id="bar-tof-proximity" class="linear-fill linear-fill-tof"></div>
@@ -304,12 +304,30 @@
         </label>
       </div>
 
+      <div class="servo-calib-bar">
+        <div class="servo-calib-info">
+          <span class="servo-calib-head">
+            <span class="field-label">Faixas Calibradas (Altura)</span>
+            <span id="badge-servo-calib" class="badge badge-neutral">PADRÃO</span>
+          </span>
+          <span class="servo-calib-ranges mono">
+            <span id="val-servo1-range">S1: 180°→70°</span> • <span id="val-servo2-range">S2: 90°→130°</span>
+          </span>
+        </div>
+        <button id="btn-open-calib" type="button" class="btn btn-secondary btn-sm">Calibrar</button>
+      </div>
+
       <div id="servo-manual-controls" class="servo-manual-controls">
         <div class="field-head">
-          <label for="slider-servo-angle" class="field-label">Ângulo Manual</label>
+          <label for="slider-servo-angle" class="field-label">Servo 1 Manual (CH0)</label>
           <span id="val-servo-manual-input" class="field-val mono">90°</span>
         </div>
         <input id="slider-servo-angle" type="range" min="0" max="180" value="90" class="range-input" />
+        <div class="field-head">
+          <label for="slider-servo2-angle" class="field-label">Servo 2 Manual (CH1)</label>
+          <span id="val-servo2-manual-input" class="field-val mono">90°</span>
+        </div>
+        <input id="slider-servo2-angle" type="range" min="0" max="180" value="90" class="range-input" />
         <div class="servo-presets" role="group" aria-label="Predefinições de ângulo">
           <button type="button" class="btn btn-preset" data-servo-preset="45">45°</button>
           <button type="button" class="btn btn-preset" data-servo-preset="75">75°</button>
@@ -519,6 +537,74 @@
         <div class="modal-footer-spacer"></div>
         <button id="btn-cfg-close" type="button" class="btn btn-secondary">Fechar</button>
         <button id="btn-cfg-save" type="button" class="btn btn-primary">Salvar Configurações</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Modal de Calibração Guiada dos Servos -->
+  <div id="calib-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="calib-modal-title">
+    <div class="modal-card modal-card-wide">
+      <header class="modal-header">
+        <h2 id="calib-modal-title" class="panel-title">Calibração Guiada dos Servos</h2>
+        <p class="panel-subtitle">Defina os ângulos de altura máxima e mínima independentemente para cada servo</p>
+      </header>
+
+      <div class="modal-body">
+        <div class="calib-steps" aria-label="Etapas da calibração">
+          <span class="calib-step" data-calib-step="1">1/4 S1 Máx</span>
+          <span class="calib-step" data-calib-step="2">2/4 S1 Mín</span>
+          <span class="calib-step" data-calib-step="3">3/4 S2 Máx</span>
+          <span class="calib-step" data-calib-step="4">4/4 S2 Mín</span>
+        </div>
+
+        <p id="calib-instruction" class="modal-hint">
+          Ajuste o Servo 1 (CH0) até a altura máxima desejada e clique em Confirmar.
+        </p>
+
+        <div class="calib-live-box">
+          <div class="field-head">
+            <label for="calib-slider" id="calib-control-label" class="field-label">Ângulo do Servo Ativo (0°–180°)</label>
+            <div class="calib-input-row">
+              <input id="calib-input" type="number" min="0" max="180" step="0.5" value="90" class="text-input mono calib-num-input" />
+              <span class="mono">°</span>
+            </div>
+          </div>
+          <input id="calib-slider" type="range" min="0" max="180" step="0.5" value="90" class="range-input" />
+          <div class="calib-nudge-row" role="group" aria-label="Ajuste fino de ângulo">
+            <button type="button" class="btn btn-preset" data-calib-delta="-10">-10°</button>
+            <button type="button" class="btn btn-preset" data-calib-delta="-5">-5°</button>
+            <button type="button" class="btn btn-preset" data-calib-delta="-1">-1°</button>
+            <button type="button" class="btn btn-preset" data-calib-delta="1">+1°</button>
+            <button type="button" class="btn btn-preset" data-calib-delta="5">+5°</button>
+            <button type="button" class="btn btn-preset" data-calib-delta="10">+10°</button>
+          </div>
+        </div>
+
+        <div class="calib-summary-grid">
+          <div class="stat-tile calib-summary-tile" data-calib-card="1">
+            <span class="stat-label">Servo 1 — Altura Máxima</span>
+            <span id="val-calib-s1-max" class="stat-value mono">70.0°</span>
+          </div>
+          <div class="stat-tile calib-summary-tile" data-calib-card="2">
+            <span class="stat-label">Servo 1 — Altura Mínima</span>
+            <span id="val-calib-s1-min" class="stat-value mono">180.0°</span>
+          </div>
+          <div class="stat-tile calib-summary-tile" data-calib-card="3">
+            <span class="stat-label">Servo 2 — Altura Máxima</span>
+            <span id="val-calib-s2-max" class="stat-value mono">130.0°</span>
+          </div>
+          <div class="stat-tile calib-summary-tile" data-calib-card="4">
+            <span class="stat-label">Servo 2 — Altura Mínima</span>
+            <span id="val-calib-s2-min" class="stat-value mono">90.0°</span>
+          </div>
+        </div>
+      </div>
+
+      <footer class="modal-footer">
+        <button id="btn-calib-reset" type="button" class="btn btn-secondary">Restaurar Padrão</button>
+        <div class="modal-footer-spacer"></div>
+        <button id="btn-calib-cancel" type="button" class="btn btn-secondary">Cancelar</button>
+        <button id="btn-calib-confirm" type="button" class="btn btn-primary">Confirmar e Avançar</button>
       </footer>
     </div>
   </div>

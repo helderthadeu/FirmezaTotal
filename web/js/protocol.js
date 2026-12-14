@@ -9,8 +9,9 @@ export const HW_CONSTANTS = Object.freeze({
   TOF_GRID_SIZE: 4,
   TOF_ZONE_COUNT: 16,
   TOF_HZ: 15,
+  TOF_GROUND_REF_MM: 25,
   TOF_MIN_DIST_MM: 0,
-  TOF_MAX_DIST_MM: 220,
+  TOF_MAX_DIST_MM: 50,
   TOF_DISPLAY_MAX_MM: 1200,
   TOF_MIN_ACTIVE_ZONES: 2,
   TOF_VALID_STATUSES: Object.freeze([5, 6, 9, 10]),
@@ -20,6 +21,10 @@ export const HW_CONSTANTS = Object.freeze({
   SERVO_CHANNEL: 0,
   SERVO_CHANNEL_2: 1,
   SERVO_2_MIRROR: true,
+  SERVO_1_MIN_DEG: 180,
+  SERVO_1_MAX_DEG: 70,
+  SERVO_2_MIN_DEG: 90,
+  SERVO_2_MAX_DEG: 130,
   SERVO_FREQ_HZ: 50,
   SERVO_MIN_US: 600,
   SERVO_MAX_US: 2400,
@@ -28,7 +33,7 @@ export const HW_CONSTANTS = Object.freeze({
   SERVO_MIN_ANGLE_DEG: 10,
   SERVO_MAX_ANGLE_DEG: 170,
   SERVO_SMOOTH_ALPHA: 0.85,
-  INVERT_SERVO_DIRECTION: true,
+  INVERT_SERVO_DIRECTION: false,
   SERVO_FIXED_DELAY_MS: 20,
 
   MOTOR_PWM_MAX: 255,
@@ -111,27 +116,57 @@ export function computeLockoutMs(speedKmh, speedCalcEnabled) {
 
 /**
  * Replica exatamente MatrixToFSensor::robustMinDistance de src/main.cpp:
- * - Exige ao menos TOF_MIN_ACTIVE_ZONES zonas válidas (rejeita pixel único ruidoso).
- * - Ordena cópia crescente e calcula a média das zonas 1..min(count,4)-1 para
- *   descartar o outlier mais próximo mantendo alta responsividade.
+ * - Espera os 16 pontos (com pontos ausentes substituídos por TOF_MAX_DIST_MM).
+ * - Ordena cópia crescente e calcula a média aparada das zonas centrais (2..13 em 16),
+ *   descartando 2 outliers baixos e 2 altos.
  */
-export function robustMinDistance(validDistsMm) {
-  if (!validDistsMm || validDistsMm.length < HW_CONSTANTS.TOF_MIN_ACTIVE_ZONES) {
+export function robustMinDistance(zoneDistsMm) {
+  if (!zoneDistsMm || zoneDistsMm.length === 0) {
     return HW_CONSTANTS.TOF_MAX_DIST_MM;
   }
 
-  const sorted = [...validDistsMm].sort((a, b) => a - b);
+  const sorted = [...zoneDistsMm].sort((a, b) => a - b);
   const count = sorted.length;
+  if (count >= 6) {
+    let sum = 0;
+    const end = count - 2;
+    for (let i = 2; i < end; i++) {
+      sum += sorted[i];
+    }
+    return sum / (end - 2);
+  }
+
   if (count === 1) {
     return sorted[0];
   }
 
-  const end = Math.min(count, 4);
   let sum = 0;
-  for (let i = 1; i < end; i++) {
+  for (let i = 1; i < count; i++) {
     sum += sorted[i];
   }
-  return sum / (end - 1);
+  return sum / (count - 1);
+}
+
+/**
+ * Mapeia distância filtrada (0..50 mm) para altura normalizada 0..1 (0 = altura mínima / perto, 1 = altura máxima / longe).
+ */
+export function distanceToNormalizedHeight(distMm, invert = HW_CONSTANTS.INVERT_SERVO_DIRECTION) {
+  const spanDist = HW_CONSTANTS.TOF_MAX_DIST_MM - HW_CONSTANTS.TOF_MIN_DIST_MM;
+  let h = clamp((Number(distMm) - HW_CONSTANTS.TOF_MIN_DIST_MM) / spanDist, 0, 1);
+  if (invert) {
+    h = 1 - h;
+  }
+  return h;
+}
+
+/**
+ * Interpola o ângulo independente de um servo entre seus pontos calibrados de altura mínima e máxima.
+ */
+export function computeCalibratedServoAngle(normHeight, minDeg, maxDeg) {
+  const h = clamp(Number(normHeight), 0, 1);
+  const aMin = clamp(Number(minDeg), HW_CONSTANTS.SERVO_ABS_MIN_DEG, HW_CONSTANTS.SERVO_ABS_MAX_DEG);
+  const aMax = clamp(Number(maxDeg), HW_CONSTANTS.SERVO_ABS_MIN_DEG, HW_CONSTANTS.SERVO_ABS_MAX_DEG);
+  return clamp(aMin + h * (aMax - aMin), HW_CONSTANTS.SERVO_ABS_MIN_DEG, HW_CONSTANTS.SERVO_ABS_MAX_DEG);
 }
 
 /**
@@ -139,14 +174,10 @@ export function robustMinDistance(validDistsMm) {
  * respeitando INVERT_SERVO_DIRECTION.
  */
 export function distanceToTargetAngle(distMm) {
-  const spanDist = HW_CONSTANTS.TOF_MAX_DIST_MM - HW_CONSTANTS.TOF_MIN_DIST_MM;
-  let t = clamp((HW_CONSTANTS.TOF_MAX_DIST_MM - Number(distMm)) / spanDist, 0, 1);
-  if (HW_CONSTANTS.INVERT_SERVO_DIRECTION) {
-    t = 1 - t;
-  }
+  const h = distanceToNormalizedHeight(distMm, HW_CONSTANTS.INVERT_SERVO_DIRECTION);
   return (
     HW_CONSTANTS.SERVO_MIN_ANGLE_DEG +
-    t * (HW_CONSTANTS.SERVO_MAX_ANGLE_DEG - HW_CONSTANTS.SERVO_MIN_ANGLE_DEG)
+    h * (HW_CONSTANTS.SERVO_MAX_ANGLE_DEG - HW_CONSTANTS.SERVO_MIN_ANGLE_DEG)
   );
 }
 
@@ -178,18 +209,42 @@ export function buildRoutineCmd(name, speed = HW_CONSTANTS.MOTOR_DEFAULT_SPEED) 
   };
 }
 
-export function buildServoCmd(mode, angleDeg = HW_CONSTANTS.SERVO_MAX_ANGLE_DEG, mirror) {
+export function buildServoCmd(mode, angleDeg = HW_CONSTANTS.SERVO_MAX_ANGLE_DEG, mirror, angleDeg2) {
   const cmd = {
     type: 'servo',
     mode,
-    angle_deg: clamp(
+  };
+  if (angleDeg !== undefined && angleDeg !== null && Number.isFinite(Number(angleDeg))) {
+    cmd.angle_deg = clamp(
       Number(angleDeg),
       HW_CONSTANTS.SERVO_ABS_MIN_DEG,
       HW_CONSTANTS.SERVO_ABS_MAX_DEG
-    ),
-  };
+    );
+  }
+  if (angleDeg2 !== undefined && angleDeg2 !== null && Number.isFinite(Number(angleDeg2))) {
+    cmd.angle_deg_2 = clamp(
+      Number(angleDeg2),
+      HW_CONSTANTS.SERVO_ABS_MIN_DEG,
+      HW_CONSTANTS.SERVO_ABS_MAX_DEG
+    );
+  }
   if (typeof mirror === 'boolean') {
     cmd.mirror = mirror;
+  }
+  return cmd;
+}
+
+export function buildServoCalibCmd(action, angleDeg) {
+  const cmd = {
+    type: 'servo_calibration',
+    action,
+  };
+  if (angleDeg !== undefined && angleDeg !== null && Number.isFinite(Number(angleDeg))) {
+    cmd.angle_deg = clamp(
+      Number(angleDeg),
+      HW_CONSTANTS.SERVO_ABS_MIN_DEG,
+      HW_CONSTANTS.SERVO_ABS_MAX_DEG
+    );
   }
   return cmd;
 }
@@ -198,6 +253,13 @@ export function buildPingCmd(clientTs = Date.now()) {
   return {
     type: 'ping',
     client_ts: clientTs,
+  };
+}
+
+export function buildSerialStreamCmd(enabled = true) {
+  return {
+    type: 'serial_stream',
+    enabled: Boolean(enabled),
   };
 }
 
@@ -241,6 +303,26 @@ export function cmdToSerialLine(cmdObj) {
         return 'x\n';
       }
       return null;
+    }
+
+    case 'servo_calibration': {
+      switch (cmdObj.action) {
+        case 'start':
+          return 'cal start\n';
+        case 'set':
+          if (cmdObj.angle_deg !== undefined && Number.isFinite(Number(cmdObj.angle_deg))) {
+            return `cal ${Number(cmdObj.angle_deg).toFixed(1)}\n`;
+          }
+          return null;
+        case 'confirm':
+          return 'cal ok\n';
+        case 'cancel':
+          return 'cal cancel\n';
+        case 'reset':
+          return 'cal reset\n';
+        default:
+          return null;
+      }
     }
 
     default:
