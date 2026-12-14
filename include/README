@@ -15,14 +15,16 @@ Define a ponte **thread-safe** entre as tarefas de tempo real no **Core 1** (`vS
 - **`MotorCmdSource`**: origem do comando (`SERIAL_SRC`, `WS_SRC`, `HTTP_SRC`), usada para rastrear a fonte ativa de condução (ex.: acionar o Dead-Man Switch apenas quando a fonte ativa for `WS_SRC`).
 - **`MotorCmdType`**: tipos de comando aceitos pela fila (`CMD_DRIVE`, `CMD_SET_DEFAULT_SPEED`, `CMD_ROUTINE`, `CMD_CENTER`, `CMD_ESTOP`).
 - **`RoutineName`**: rotinas de diagnóstico (`NONE`, `TEST`, `RODAS`, `ABORT`).
+- **`ServoCalibStep`**: estados da calibração guiada de 4 etapas (`IDLE`, `S1_MAX`, `S1_MIN`, `S2_MAX`, `S2_MIN`).
+- **`ServoCalibrationState`**: estado completo da calibração (`enabled`, `calibrated`, `active`, `step`, `live_angle_deg`, limites efetivos `s1_min_deg..s2_max_deg` e rascunhos `draft_*`).
 - **`MotorCmd`**: mensagem enfileirada na `motorCommandQueue` (`8` slots), contendo tipo, fonte, `motor_a`, `motor_b`, `speed`, `routine` e `seq`.
 - **`SystemConfig`**: configurações persistentes do sistema:
   - Rede: `ap_ssid[33]`, `ap_password[65]`, `sta_enabled`, `sta_ssid[33]`, `sta_password[65]`.
   - Motores: `motor_default_speed` (`0..255`, padrão `100`).
-  - Servo: `servo_manual_mode` (`false` = `auto`), `servo_manual_angle_deg` (`0..180`, padrão `90.0f`), `servo_invert` (padrão `true`), `servo_mirror` (padrão `true`).
+  - Servo: `servo_manual_mode` (`false` = `auto`), `servo_manual_angle_deg` (`0..180`, padrão `90.0f`), `servo2_manual_angle_deg` (`0..180`, padrão `90.0f`), `servo_invert` (padrão `false`), `servo_mirror` (padrão `true`), limites calibrados `servo1_min_deg` (`180.0f`), `servo1_max_deg` (`70.0f`), `servo2_min_deg` (`90.0f`), `servo2_max_deg` (`130.0f`) e `servo_calibrated`.
 - **`TelemetrySnapshot`**: retrato consistente do estado do veículo para o frame `telemetry` (15 Hz) e `GET /api/v1/status`:
   - **ToF**: `tof_ok`, `tof_zones_mm[16]` (valor `-1` representa zona inválida / `null` no JSON), `tof_zones_status[16]`, `tof_valid_zones`, `tof_min_dist_mm`, `tof_errors`, `tof_recoveries`, `tof_last_frame_ms`.
-  - **Servos**: `servo_enabled`, `servo_ok`, `servo_manual_mode`, `servo_mirror`, `servo_raw_target_deg`, `servo_current_deg`, `servo_pulse_us`, `servo_ticks`, `servo2_current_deg`, `servo2_pulse_us`, `servo2_ticks`, `servo_lockout_ms`.
+  - **Servos**: `servo_enabled`, `servo_ok`, `servo_manual_mode`, `servo_mirror`, `servo_raw_target_deg`, `servo_current_deg`, `servo_pulse_us`, `servo_ticks`, `servo2_raw_target_deg`, `servo2_current_deg`, `servo2_pulse_us`, `servo2_ticks`, `servo_lockout_ms`.
   - **Motores**: `motors_enabled`, `motors_speed_a`, `motors_speed_b`, `motors_default_speed`, `motors_kick_active`, `motors_steer_hold_ms`, `motors_steer_max_hold_ms`, `motors_steer_cutoff`, `motors_routine`.
   - **Veículo e Sistema**: `vehicle_speed_calc_enabled`, `vehicle_speed_kmh`, `vehicle_pulses_total`, `system_latency_ms`.
 - **`WebEvent`**: evento assíncrono (`ts`, `level[8]`, `source[12]`, `message[144]`) enviado pela fila `webEventQueue` (`12` slots; se cheia, descarta o evento mais antigo para preservar os mais recentes).
@@ -31,8 +33,8 @@ Define a ponte **thread-safe** entre as tarefas de tempo real no **Core 1** (`vS
 
 - **E-Stop Atômico**: `extern std::atomic<bool> g_estopRequested;` — sinalizador de prioridade máxima inspecionado por `vMotorControlTask` e pelos loops de espera/kick-start antes de qualquer outra ação.
 - **Inicialização e NVS (`Preferences`, namespace `"firmeza"`)**:
-  - `bridgeInit()`: cria `motorCommandQueue` (8) e `webEventQueue` (12), carrega chaves NVS (`ap_ssid`, `ap_pass`, `sta_en`, `sta_ssid`, `sta_pass`, `def_spd`, `srv_man`, `srv_ang`, `srv_inv`, `srv_mir`), sanitiza valores e inicializa o snapshot padrão.
-  - `bridgeGetConfig()` / `bridgeUpdateConfig(...)`: leitura e atualização thread-safe via `configMux`, com flag opcional `persistNvs` e detecção automática de alteração Wi-Fi (`outWifiChanged`).
+  - `bridgeInit()`: cria `motorCommandQueue` (8), `webEventQueue` (12) e `g_serialMutex`, carrega chaves NVS (`ap_ssid`, `ap_pass`, `sta_en`, `sta_ssid`, `sta_pass`, `def_spd`, `srv_man`, `srv_ang`, `srv2_ang`, `srv_inv`, `srv_mir`, `s1_min`, `s1_max`, `s2_min`, `s2_max`, `srv_cal`), sanitiza valores e inicializa o snapshot padrão.
+  - `bridgeGetConfig()` / `bridgeUpdateConfig(...)`: leitura e atualização thread-safe via `configMux`, com flag opcional `persistNvs` (ou flush assíncrono via `bridgeFlushPendingNvs()`) e detecção automática de alteração Wi-Fi (`outWifiChanged`).
 - **Telemetria (`telemetryMux`)**:
   - `bridgeGetTelemetry()` retorna cópia por valor de `TelemetrySnapshot`.
   - `bridgeUpdateTofTelemetry(...)`, `bridgeUpdateServoTelemetry(...)`, `bridgeUpdateMotorTelemetry(...)`, `bridgeUpdateVehicleTelemetry(...)` e `bridgeSetClientLatencyMs(...)` atualizam cada bloco no Core 1 sem bloquear o Core 0.
@@ -41,7 +43,12 @@ Define a ponte **thread-safe** entre as tarefas de tempo real no **Core 1** (`vS
   - `bridgeSendMotorCmd(cmd)` / `bridgeReceiveMotorCmd(outCmd, ticksToWait)` / `bridgeClearMotorCmdQueue()`: envio não-bloqueante (com substituição de item antigo para `CMD_DRIVE` se a fila estiver cheia) e consumo no Core 1.
   - `bridgeRecordWsHeartbeat()`, `bridgeGetLastWsHeartbeatMs()`, `bridgeNotifyWsClientCount(count)`, `bridgeGetWsClientCount()`: suporte ao timeout de `500 ms` do Dead-Man Switch.
 - **Arbitragem do Servo (atômicos + `configMux`/`telemetryMux`)**:
-  - `bridgeSetServoMode(manualMode, angleDeg)`, `bridgeSetServoInvert(invert)`, `bridgeSetServoMirror(mirror)` e seus respectivos getters (`bridgeIsServoManual()`, `bridgeGetServoManualAngle()`, `bridgeIsServoInverted()`, `bridgeIsServoMirror()`).
+  - `bridgeSetServoMode(manualMode, angleDeg)`, `bridgeSetServoManualAngles(...)`, `bridgeSetServoInvert(invert)`, `bridgeSetServoMirror(mirror)` e seus respectivos getters (`bridgeIsServoManual()`, `bridgeGetServoManualAngle()`, `bridgeGetServo2ManualAngle()`, `bridgeIsServoInverted()`, `bridgeIsServoMirror()`).
+- **Calibração Guiada em 4 Etapas**:
+  - `bridgeSetServoCalibEnabled(enabled)`, `bridgeIsServoCalibEnabled()`, `bridgeIsServoCalibActive()`, `bridgeGetServoCalibState()`, `bridgeServoCalibStart(...)`, `bridgeServoCalibSetAngle(...)`, `bridgeServoCalibConfirm(...)`, `bridgeServoCalibCancel()`, `bridgeServoCalibReset(...)`, `bridgeFlushPendingNvs()` e `bridgeCalibStepToStr(step)`.
+- **Serial Thread-Safe & Stream WebSerial**:
+  - `bridgeLockSerial(timeoutTicks)`, `bridgeUnlockSerial()`, `bridgeSerialWriteLine(line)`.
+  - `bridgeSetSerialStreamEnabled(enabled)`, `bridgeTouchSerialStream()`, `bridgeIsSerialStreamActive()`.
 - **Eventos e Utilitários**:
   - `bridgeEmitEvent(level, source, fmt, ...)` / `bridgePopEvent(outEvt)`.
   - `bridgeRoutineToStr(r)` e `bridgeResetReasonToStr(reason)`.
@@ -59,6 +66,8 @@ Expõe a interface de inicialização e controle do servidor web embarcado no **
   - Cria a tarefa `vWebTelemetryTask` (`6144 B`, prioridade `1`, fixada no **Core 0**).
 - **`void webServerRequestWifiReload()`**:
   - Agenda o recarregamento da configuração Wi-Fi na `vWebTelemetryTask` com debounce de `450 ms`, evitando quedas imediatas antes de devolver a resposta HTTP `POST /api/v1/config`.
+- **`bool webServerHandleSerialJsonLine(const char *line)`**:
+  - Processa linhas JSON enviadas via USB WebSerial (`115200` baud), reutilizando os mesmos handlers de comandos WebSocket (`drive`, `estop`, `servo`, `servo_calibration`, `routine`, `ping`) e habilitando stream de telemetria JSON pela Serial.
 
 ---
 

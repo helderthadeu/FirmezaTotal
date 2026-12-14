@@ -8,12 +8,12 @@ Sistema embarcado para ESP32 (`esp32dev`, Arduino + FreeRTOS) que integra sensor
 
 - **Sensoriamento ToF 4x4 a 15 Hz (`VL53L5CX` @ `0x29`)**:
   - Leitura das 16 zonas de distância, filtrando apenas medições válidas (`target_status` em `{5, 6, 9, 10}` e `nb_target_detected > 0`).
-  - Rejeição de ruído de pixel único (`TOF_MIN_ACTIVE_ZONES = 2`) e cálculo de distância mínima robusta (`robustMinDistance()`), descartando o outlier mais próximo.
-  - Recuperação automática de módulo e barramento I2C (`i2cBusRecover`) após 5 erros consecutivos (`TOF_MAX_ERRORS`) ou 1500 ms sem novos frames (`TOF_STALE_MS`).
-- **Controle Duplo de Servos (`PCA9685` @ `0x40`)**:
+  - Média aparada sobre os 16 pontos (`robustMinDistance()`, descartando 2 outliers baixos e 2 altos — `vals[2..13]`) com zonas ausentes substituídas por `TOF_MAX_DIST_MM = 50.0 mm` (referência de solo `25.0 mm`, diagnóstico `TOF_MIN_ACTIVE_ZONES = 2`).
+  - Recuperação automática de módulo e barramento I2C (`i2cBusRecover`) após 5 erros consecutivos (`TOF_MAX_ERRORS`) ou 1500 ms sem novos frames (`TOF_STALE_MS`), com backoff exponencial progressivo até `12000 ms` (`TOF_MAX_STALE_BACKOFF_MS`) e `TOF_I2C_MAX_PACKET_SIZE = 128`.
+- **Controle Duplo e Calibração Independente dos Servos (`PCA9685` @ `0x40`)**:
   - Acionamento simultâneo dos canais **0** (Servo 1) e **1** (Servo 2) sob um único lock do barramento I2C.
-  - Mapeamento linear em tempo real da faixa ativa **`0..220 mm`** para **`10°..170°`** (`160°` úteis, ~`8°/cm`), com inversão configurável em runtime (`servo.invert`, padrão `true`) e filtro exponencial EMA (`SERVO_SMOOTH_ALPHA = 0.85`).
-  - Espelhamento do Servo 2 configurável em runtime (`servo.mirror`, padrão `true`: `180° - ângulo`), alternância entre modo **Automático (ToF)** e **Manual (`0°..180°`)**, e detecção automática de queda de tensão/reset de prescaler no PCA9685.
+  - Mapeamento contínuo da faixa ativa **`0..50 mm`** (referência de solo `25 mm`) para altura normalizada (`0..1`), filtro exponencial EMA (`SERVO_SMOOTH_ALPHA = 0.85`) e interpolação independente entre limites calibrados (`S1: 180°..70°` = `2,2°/mm`, `S2: 90°..130°` = `0,8°/mm`).
+  - Serviço de calibração guiada em 4 etapas (`ENABLE_SERVO_CALIBRATION = 1`: `s1_max` -> `s1_min` -> `s2_max` -> `s2_min`) acessível via cockpit web ou Serial (`cal`), além de controle manual independente (`angle_deg` e `angle_deg_2`), espelhamento opcional (`servo.mirror`, padrão `true`), inversão configurável (`servo.invert`, padrão `false`) e detecção automática de reset de prescaler no PCA9685.
 - **Tração e Direção DC (`Motor Shield L293D/L293DD`)**:
   - Canal A para tração traseira (PWM 400 Hz, com pulso de partida *kick-start* de `180 PWM` por `80 ms` para vencer o atrito estático).
   - Canal B para atuador DC de direção dianteira, com **proteção térmica automática** após `3000 ms` contínuos em *hold*.
@@ -47,7 +47,7 @@ O firmware isola a pilha de rede das tarefas de tempo real e do barramento I2C e
   - `motorCommandQueue` (`8` slots `MotorCmd`): unifica comandos vindos do WebSocket, HTTP e Serial; `CMD_ESTOP` é inserido na frente da fila via `xQueueSendToFront`.
   - `webEventQueue` (`12` slots `WebEvent`): fila de eventos assíncronos (`info`, `warn`, `error`) drenada pelo `vWebTelemetryTask` para os clientes WebSocket.
   - **Regra de I2C**: Nenhuma callback HTTP/WS do Core 0 acessa `Wire`, `tofSensor` ou `servoCtrl` diretamente; o barramento I2C (`100 kHz`) pertence exclusivamente ao Core 1 sob `i2cMutex`.
-- **Task Watchdog Timer (TWDT)**: configurado para **`10 s`** (`WDT_TIMEOUT_SECONDS = 10`, superior ao upload de firmware do VL53L5CX que leva ~1–3 s), com reset explícito em todas as loops de espera e rotinas.
+- **Task Watchdog Timer (TWDT)**: configurado para **`20 s`** (`WDT_TIMEOUT_SECONDS = 20`, margem >2× acima do upload de firmware do VL53L5CX + gravação LittleFS/NVS), com reset explícito em todos os loops de espera e rotinas.
 - **Diagnóstico de Reset**: verifica `esp_reset_reason()` no boot, alertando explicitamente em caso de `ESP_RST_BROWNOUT` ou `ESP_RST_TASK_WDT` e reportando o motivo na telemetria.
 
 ---
@@ -115,22 +115,23 @@ Mapeamento validado na bancada para a placa **DOIT L293DD preta** (com `CA`/`CB`
 
 ### 1. Aquisição e Filtragem ToF (`MatrixToFSensor`)
 
-- Resolução `4x4` (`16` zonas) a `15 Hz`.
-- Zonas válidas exigem `nb_target_detected[i] > 0` e `target_status[i]` em `{5, 6, 9, 10}`. Zonas inválidas são publicadas como `null` (`-1` internamente).
-- As distâncias válidas são limitadas à faixa ativa `[0.0, 220.0] mm`.
-- Se houver menos de `2` zonas válidas (`TOF_MIN_ACTIVE_ZONES`), `robustMinDistance()` retorna `220.0 mm` (caminho livre), evitando disparos por ruído de 1 pixel.
-- Caso contrário, ordena as distâncias válidas em ordem crescente e calcula a média dos índices `1` até `min(count, 4) - 1`, descartando o menor valor (*outlier* mais próximo).
+- Resolução `4x4` (`16` zonas) a `15 Hz`, com `TOF_I2C_MAX_PACKET_SIZE = 128` para acelerar transações no ESP32.
+- Zonas válidas exigem `nb_target_detected[i] > 0` e `target_status[i]` em `{5, 6, 9, 10}`. Zonas inválidas são publicadas como `null` (`-1` internamente) e substituídas por `TOF_MAX_DIST_MM = 50.0 mm` no cálculo de altura.
+- As leituras válidas são limitadas à faixa ativa `[0.0, 50.0] mm` (sensor montado a ~`25.0 mm` do solo plano, `TOF_GROUND_REF_MM`).
+- `robustMinDistance()` ordena os 16 pontos em ordem crescente e calcula a **média aparada das 12 zonas centrais (`vals[2..13]`)**, descartando 2 outliers baixos e 2 outliers altos.
 
-### 2. Mapeamento Distância -> Ângulo e Filtro EMA
+### 2. Mapeamento Altura -> Ângulos Independentes e Calibração
 
-- Normalização linear na faixa de `20 cm` (`0..220 mm`):
-  - `t = clamp((220.0 - measuredDistMm) / 220.0, 0.0, 1.0)`
-  - Se `bridgeIsServoInverted()` for `true` (padrão): `t = 1.0 - t`.
-  - `rawAngle = 10.0 + t * 160.0` (faixa útil `10°..170°`, ~`8°/cm`).
+- Normalização linear na faixa de `50 mm` (`0.0..50.0 mm`):
+  - `rawH = clamp((measuredDistMm - 0.0) / 50.0, 0.0, 1.0)`
+  - Se `bridgeIsServoInverted()` for `true` (`false` por padrão): `rawH = 1.0 - rawH`.
 - Suavização exponencial (EMA):
-  - `filteredAngle = 0.85 * rawAngle + 0.15 * filteredAngle` (`SERVO_SMOOTH_ALPHA = 0.85`).
-- Modo **Manual**: `vSensorTask` continua lendo o ToF e atualizando a telemetria na UI normalmente, mas não publica em `angleQueue`; `vServoTask` aplica `servo_manual_angle_deg` (`0°..180°`).
-- **Servo 2**: recebe `computeServo2Angle(deg1, mirror)` -> `180.0 - deg1` quando `mirror == true`, ou `deg1` quando `false`.
+  - `filteredHeight = 0.85 * rawH + 0.15 * filteredHeight` (`SERVO_SMOOTH_ALPHA = 0.85`).
+- **Interpolação independente por servo (`lerpClampedAngle`)**: cada canal interpola `filteredHeight` (`0..1`) entre seus próprios limites calibrados:
+  - **Servo 1 (CH0)**: padrão `180.0°` (`s1_min_deg`) até `70.0°` (`s1_max_deg`) — `2,2°/mm`.
+  - **Servo 2 (CH1)**: padrão `90.0°` (`s2_min_deg`) até `130.0°` (`s2_max_deg`) — `0,8°/mm`.
+- **Calibração guiada em 4 etapas (`ENABLE_SERVO_CALIBRATION = 1`)**: percorre `s1_max` -> `s1_min` -> `s2_max` -> `s2_min` via cockpit web (`servo_calibration`) ou Serial (`cal`), salvando os novos limites na NVS (`s1_min`, `s1_max`, `s2_min`, `s2_max`, `srv_cal`).
+- Modo **Manual**: `vSensorTask` continua lendo o ToF e atualizando a telemetria na UI normalmente; `vServoTask` aplica independentemente `angle_deg` (Servo 1) e `angle_deg_2` (Servo 2, ou `180° - angle_deg` quando espelhado).
 
 ### 3. Estimativa de Velocidade e Lockout do Servo
 
@@ -172,6 +173,7 @@ Quando `ENABLE_SPEED_CALC == 0` (padrão atual), o delay de lockout entre atuali
 | `m <A> <B>` | Obrigatórios (`-255..255`) | Controla simultaneamente Motor A e Motor B. |
 | `t` \| `test [spd]` | Opcional (usa `defaultSpeed`) | Executa rotina completa em 5 etapas: frente `3 s` -> ré `3 s` -> para `0,5 s` -> direita `1 s` -> centro `0,5 s` -> esquerda `1 s` -> para. |
 | `tr` \| `rodas [spd]` | Opcional (padrão `255`) | Executa rotina isolada de direção em 4 etapas: `+spd` `0,8 s` -> desligado `1,5 s` -> `-spd` `0,8 s` -> desligado `1,5 s`. |
+| `cal [cmd]` | `start`, `<0..180>`, `ok`, `cancel`, `reset`, `status` | Controla a calibração guiada de 4 etapas dos servos (quando `ENABLE_SERVO_CALIBRATION == 1`). |
 | `p` | — | Imprime status atual (`A`, `B` e `Vel padrao`). |
 | `h` \| `?` | — | Exibe a lista de comandos no Serial. |
 
@@ -187,14 +189,14 @@ O diretório `web/` contém uma aplicação modular **ES Modules** pura (HTML5, 
 
 1. **Wi-Fi SoftAP (Padrão)**: conecte-se à rede **`FirmezaTotal-AP`** (aberta por padrão; configurável) e acesse `http://192.168.4.1` ou `http://firmeza.local` (mDNS). WebSocket em `ws://192.168.4.1/ws`.
 2. **Wi-Fi STA (Opcional)**: habilitável no modal **Configurações** (`WIFI_AP_STA`), permitindo acesso simultâneo pela rede local sem perder o SoftAP.
-3. **USB WebSerial (Fallback)**: disponível na barra **Conexão** (`115200` baud) para controle e diagnóstico via cabo USB sem Wi-Fi. Requer navegador baseado em Chromium em contexto seguro (`localhost` ou HTTPS).
+3. **USB WebSerial (Fallback com JSON bidirecional)**: disponível na barra **Conexão** (`115200` baud) para controle, calibração e telemetria a 15 Hz via cabo USB sem Wi-Fi (`webServerHandleSerialJsonLine`). Requer navegador baseado em Chromium em contexto seguro (`localhost` ou HTTPS).
 4. **Simulador Local (*Digital Twin* Offline)**: simula o VL53L5CX, filtro EMA, PCA9685 duplo, L293D (com kick-start e corte térmico de 3 s), rotinas e encoder a 15 Hz, com cenários `Onda Automática (C0↔C3)`, `Obstáculo Manual`, `Ruído 1 Pixel` e `Caminho Livre`.
 
 ### Painéis do Cockpit
 
 - **Controle do Veículo**: joystick 2D (mouse/touch), D-pad (`W`/`A`/`S`/`D`/`C`), atalhos de teclado (`WASD`, Setas, `C`, `Espaço`/`X`), modo *Cruise* (travar comando), slider de velocidade padrão, medidores bidirecionais de PWM (com badge de *Kick-Start*), barra de proteção térmica da direção e botões de rotinas (`t`, `tr`, `Abortar`).
-- **Sensor ToF 4x4**: grade térmica 4x4 com distância em `mm` e status por célula, distância mínima robusta, contagem de zonas válidas, recuperações I2C e barra de proximidade (`0–220 mm`).
-- **Ação dos Servos**: mostrador semicircular Canvas para Servo 1 (CH0) e Servo 2 (CH1), exibição de ângulos, `pulse_us`, `ticks`, alvo bruto e lockout; alternância `Automático ToF` / `Manual`, switch de espelhamento do Servo 2, slider `0°–180°` e presets (`45°`, `75°`, `90°`, `105°`, `135°`).
+- **Sensor ToF 4x4**: grade térmica 4x4 com distância em `mm` e status por célula, distância mínima aparada, contagem de zonas válidas, recuperações I2C e barra de proximidade (`0–50 mm`, referência de solo `25 mm`).
+- **Ação dos Servos**: mostrador semicircular Canvas para Servo 1 (CH0) e Servo 2 (CH1), exibição de ângulos, `pulse_us`, `ticks`, alvo bruto de ambos os servos e lockout; alternância `Automático ToF` / `Manual` (ângulos independentes para Servo 1 e Servo 2), assistente de calibração guiada em 4 etapas, switch de espelhamento, slider `0°–180°` e presets (`45°`, `75°`, `90°`, `105°`, `135°`).
 - **Telemetria Temporal & Sistema**: gráfico histórico (últimos `120` pontos) de distância ToF e ângulo do servo, velocidade (`km/h`), uptime, heap livre, motivo do último reset e clock I2C.
 - **Console de Eventos e Comandos**: log em tempo real (até `150` entradas) com filtro por `Todos`, `Comandos`, `Alertas / Erros` e `Informativos`.
 - **Modais de Conexão e Configurações**: troca entre Simulador / WebSocket / WebSerial e edição de SoftAP, STA, velocidade padrão, modo inicial, inversão e espelhamento dos servos (salvos na NVS via `/api/v1/config` ou em `localStorage` no modo Simulador).
@@ -207,8 +209,8 @@ O diretório `web/` contém uma aplicação modular **ES Modules** pura (HTML5, 
   - `POST /api/v1/config` — atualiza parcialmente ou totalmente as configurações, persiste na NVS e agenda reload Wi-Fi se credenciais mudarem (payload máximo `1536` bytes).
   - `POST /api/v1/estop` — parada de emergência redundante via HTTP (`speed_a = 0, speed_b = 0`).
 - **WebSocket (`ws://<ip>/ws`, payload máximo `1024` bytes)**:
-  - **ESP32 -> Web**: `telemetry` (~15 Hz), `event` (`info`/`warn`/`error`), `pong`, `ack`.
-  - **Web -> ESP32**: `drive`, `estop`, `set_default_speed`, `routine` (`test` | `rodas` | `abort`), `servo` (`mode`, `angle_deg`, `mirror`), `ping`.
+  - **ESP32 -> Web**: `telemetry` (~15 Hz, incluindo `servo.raw_target_deg_2` e `servo.calibration`), `event` (`info`/`warn`/`error`), `pong`, `ack`.
+  - **Web -> ESP32**: `drive`, `estop`, `set_default_speed`, `routine` (`test` | `rodas` | `abort`), `servo` (`mode`, `angle_deg`, `angle_deg_2`, `mirror`), `servo_calibration` (`start` | `set` | `confirm` | `cancel` | `reset`), `ping`.
 
 > A especificação canônica completa de schemas JSON, faixas de valores e garantias FreeRTOS está documentada em [web-firmware-interfaces.md](file:///c:/Projetos/FirmezaTotal/.agents/rules/web-firmware-interfaces.md).
 
@@ -318,21 +320,24 @@ FirmezaTotal/
 | `I2C_SDA_PIN` / `I2C_SCL_PIN` | `21` / `22` | Pinos do barramento I2C. |
 | `I2C_CLOCK_SPEED` | `100000UL` | Frequência do barramento I2C (`100 kHz`). |
 | `VL53L5CX_ADDR` / `PCA9685_ADDR` | `0x29` / `0x40` | Endereços I2C do sensor ToF e do driver PWM. |
-| `TOF_MAX_ERRORS` / `TOF_STALE_MS` | `5` / `1500` | Limites antes de acionar `recover()` no VL53L5CX. |
-| `TOF_MIN_DIST_MM` / `TOF_MAX_DIST_MM` | `0.0f` / `220.0f` | Faixa ativa de distância mapeada para o servo (`20 cm`). |
-| `TOF_MIN_ACTIVE_ZONES` | `2` | Mínimo de zonas válidas para aceitar medição ToF. |
+| `TOF_MAX_ERRORS` / `TOF_STALE_MS` | `5` / `1500` | Limites antes de acionar `recover()` no VL53L5CX (backoff máximo `TOF_MAX_STALE_BACKOFF_MS = 12000` ms). |
+| `TOF_I2C_MAX_PACKET_SIZE` | `128` | Tamanho de pacote I2C no ESP32 (reduz transações no upload do VL53L5CX). |
+| `TOF_GROUND_REF_MM` | `25.0f` | Altura nominal de referência do sensor em relação ao solo plano (`mm`). |
+| `TOF_MIN_DIST_MM` / `TOF_MAX_DIST_MM` | `0.0f` / `50.0f` | Faixa ativa simétrica de altura da suspensão (`mm`). |
+| `TOF_MIN_ACTIVE_ZONES` | `2` | Mínimo de referência para diagnósticos de zonas válidas. |
 | `ENABLE_SERVO` | `1` | Ativa (`1`) ou desativa (`0`) o PCA9685 e `vServoTask`. |
+| `ENABLE_SERVO_CALIBRATION` | `1` | Ativa (`1`) ou desativa (`0`) o serviço de calibração guiada dos servos. |
 | `ENABLE_MOTORS` | `1` | Ativa (`1`) ou desativa (`0`) o Motor Shield e `vMotorControlTask`. |
 | `ENABLE_SPEED_CALC` | `0` | Ativa (`1`) cálculo de velocidade e lockout dinâmico `20..500 ms`. |
 | `SPEED_CALC_SOURCE` | `SPEED_CALC_SOURCE_MOTOR` (`1`) | Seleciona estimativa pelo Motor A (`1`) ou encoder no `GPIO 34` (`0`). |
 | `ENABLE_RESULTS_PRINT` | `0` | Habilita prints periódicos da matriz 4x4 e ângulos no Serial (`300 ms`). |
-| `SERVO_MIN_ANGLE_DEG` / `SERVO_MAX_ANGLE_DEG` | `10.0f` / `170.0f` | Curso útil mapeado (`160°`, ~`8°/cm`). |
+| `SERVO_MIN_ANGLE_DEG` / `SERVO_MAX_ANGLE_DEG` | `10.0f` / `170.0f` | Faixa de referência padrão (na operação atual cada servo usa seus limites calibrados `s1_min..s1_max` e `s2_min..s2_max`). |
 | `SERVO_MIN_US` / `SERVO_MAX_US` | `600` / `2400` | Limites de pulso PWM a `50 Hz` (`SERVO_FREQ`). |
-| `SERVO_SMOOTH_ALPHA` | `0.85f` | Fator do filtro EMA aplicado ao ângulo do servo. |
+| `SERVO_SMOOTH_ALPHA` | `0.85f` | Fator do filtro EMA aplicado à altura normalizada. |
 | `MOTOR_DEFAULT_SPEED` | `100` | Velocidade padrão inicial da tração (`0..255`). |
 | `MOTOR_A_KICK_SPEED` / `MOTOR_A_KICK_MS` | `180` / `80` | Pulso de partida do Motor A ao sair do repouso. |
 | `MOTOR_STEER_MAX_HOLD_MS` | `3000` | Timeout térmico de proteção do Motor B (`0` desativa). |
-| `WDT_TIMEOUT_SECONDS` | `10` | Timeout do Task Watchdog Timer. |
+| `WDT_TIMEOUT_SECONDS` | `20` | Timeout do Task Watchdog Timer. |
 
 ---
 
@@ -346,7 +351,7 @@ No `setup()`, o firmware executa em ordem:
 4. Tenta inicializar o VL53L5CX até `3` vezes (`BOOT_INIT_RETRIES`, realizando upload de firmware interno e `i2cBusRecover` em caso de falha). Se falhar, delega novas tentativas à `vSensorTask`.
 5. Se `ENABLE_SERVO == 1`, tenta inicializar o PCA9685 até `3` vezes; se falhar, delega reconexão periódica à `vServoTask`.
 6. Se `ENABLE_MOTORS == 1`, inicializa os pinos e canais LEDC do Motor Shield, aplica `default_speed` salvo na NVS e imprime o menu de comandos seriais.
-7. Configura o TWDT (`10 s`), cria as tasks no **Core 1** (`vServoTask`, `vMotorControlTask`, `vSensorTask` e opcionalmente `vSpeedCalculationTask`) e chama `webServerInit()` (que monta LittleFS, sobe SoftAP/STA, mDNS `firmeza.local`, REST/WS e cria `vWebTelemetryTask` no **Core 0**).
+7. Configura o TWDT (`20 s`), cria as tasks no **Core 1** (`vServoTask`, `vMotorControlTask`, `vSensorTask` e opcionalmente `vSpeedCalculationTask`) e chama `webServerInit()` (que monta LittleFS, sobe SoftAP/STA, mDNS `firmeza.local`, REST/WS e cria `vWebTelemetryTask` no **Core 0**).
 
 ---
 

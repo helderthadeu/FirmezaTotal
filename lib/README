@@ -28,7 +28,7 @@ Atualmente, **não há bibliotecas privadas locais** em `lib/`. Todo o código d
 - `WiFi` e `ESPmDNS`: gerenciamento de SoftAP (`FirmezaTotal-AP`), STA opcional (`WIFI_AP_STA`) e hostname `firmeza.local`.
 - `LittleFS`: montagem da partição de arquivos estáticos gravada a partir de `web/` (`data_dir = web`).
 - `Preferences`: persistência NVS no namespace `"firmeza"` em `src/app_bridge.cpp`.
-- `esp_task_wdt`, `esp_timer` e `esp_system`: Watchdog (`10 s`), captura de timestamp em microssegundos para encoder e diagnóstico de motivo de reset (`esp_reset_reason()`).
+- `esp_task_wdt`, `esp_timer` e `esp_system`: Watchdog (`20 s`), captura de timestamp em microssegundos para encoder e diagnóstico de motivo de reset (`esp_reset_reason()`).
 
 ---
 

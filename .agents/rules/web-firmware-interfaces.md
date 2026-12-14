@@ -58,10 +58,25 @@ Todos os payloads são objetos JSON UTF-8 contendo obrigatoriamente o campo disc
     "current_deg": 124.5,
     "pulse_us": 1845,
     "ticks": 377,
+    "raw_target_deg_2": 55.5,
     "current_deg_2": 55.5,
     "pulse_us_2": 1155,
     "ticks_2": 236,
-    "lockout_ms": 20
+    "lockout_ms": 20,
+    "calibration": {
+      "enabled": true,
+      "calibrated": false,
+      "active": false,
+      "step": "idle",
+      "step_index": 0,
+      "active_servo": 0,
+      "target_height": "none",
+      "live_angle_deg": 90.0,
+      "s1_min_deg": 180.0,
+      "s1_max_deg": 70.0,
+      "s2_min_deg": 90.0,
+      "s2_max_deg": 130.0
+    }
   },
   "motors": {
     "enabled": true,
@@ -95,10 +110,10 @@ Regras de preenchimento do schema `telemetry`:
 - `tof.zones_mm`: array fixo de **16** elementos (`int | null`). Zonas com status inválido (`status` fora de `{5, 6, 9, 10}`) ou `nb_target_detected == 0` devem enviar `null`.
 - `tof.zones_status`: array fixo de **16** `uint8` (`target_status[0..15]`).
 - `tof.valid_zones`: contagem de zonas válidas (`0..16`); referência de corte mínimo `TOF_MIN_ACTIVE_ZONES = 2`.
-- `tof.min_dist_mm`: saída de `robustMinDistance()` na faixa `[TOF_MIN_DIST_MM=0.0, TOF_MAX_DIST_MM=220.0]`.
+- `tof.min_dist_mm`: saída da média aparada sobre os 16 pontos (`robustMinDistance()`), com zonas ausentes substituídas por `TOF_MAX_DIST_MM = 50.0` (referência de solo `25.0 mm`, faixa `[0.0, 50.0]`).
 - `servo.addr`: `"0x40"` (`PCA9685_ADDR`); `channel`: `0` (`TARGET_SERVO_CHANNEL`); `channel_2`: `1` (`TARGET_SERVO_CHANNEL_2`).
 - `servo.enabled` / `motors.enabled` / `vehicle.speed_calc_enabled`: refletem `ENABLE_SERVO`, `ENABLE_MOTORS`, `ENABLE_SPEED_CALC`.
-- `servo.mode`: `"auto"` | `"manual"`; `servo.mirror`: booleano (quando `true`, Servo 2 recebe `180.0 - current_deg`).
+- `servo.mode`: `"auto"` | `"manual"`; `servo.mirror`: booleano; em modo `"auto"`, cada servo interpola independentemente a altura normalizada (`0..1`) entre `s1_min_deg..s1_max_deg` e `s2_min_deg..s2_max_deg` definidos pelo serviço de calibração (`ENABLE_SERVO_CALIBRATION`).
 - `servo.pulse_us` / `pulse_us_2` e `servo.ticks` / `ticks_2`: calculados segundo `SERVO_MIN_US = 600`, `SERVO_MAX_US = 2400`, `SERVO_FREQ = 50` Hz (12 bits `0..4095`).
 - `servo.lockout_ms`: `SERVO_FIXED_DELAY_MS` (`20`) quando `ENABLE_SPEED_CALC == 0`, ou lockout dinâmico `20..500 ms` quando `ENABLE_SPEED_CALC == 1`.
 - `motors.speed_a` / `speed_b`: `-255..255`; `default_speed`: `0..255` (`MOTOR_DEFAULT_SPEED = 100`).
@@ -152,7 +167,8 @@ Em caso de falha, inclui `"ok": false` e `"error": "<motivo>"` (campo `error` op
 | `estop` | `{"type":"estop"}` | — | **Prioridade máxima**: seta flag atômica `estopRequested`, aborta rotina ativa e força `motorCtrl.stop()` (`A=0, B=0`). |
 | `set_default_speed` | `{"type":"set_default_speed","speed":140}` | `speed`: `0..255` | Chama `motorCtrl.setDefaultSpeed(speed)` e responde `ack`. |
 | `routine` | `{"type":"routine","name":"test","speed":100}` | `name`: `"test"` \| `"rodas"` \| `"abort"`; `speed`: `0..255` | Inicia rotina não-bloqueante equivalente a `t`/`tr` ou aborta rotina em andamento (`"abort"`). |
-| `servo` | `{"type":"servo","mode":"manual","angle_deg":90.0,"mirror":true}` | `mode`: `"auto"` \| `"manual"`; `angle_deg`: `0..180`; `mirror` (opcional): `bool` | Em `"auto"`, `vSensorTask` volta a alimentar `angleQueue`; em `"manual"`, fixa `angle_deg` ignorando ToF. Opcionalmente atualiza `mirror` para o Servo 2 (ou altera apenas `mirror` se `mode` for omitido). |
+| `servo` | `{"type":"servo","mode":"manual","angle_deg":90.0,"angle_deg_2":90.0,"mirror":true}` | `mode`: `"auto"` \| `"manual"`; `angle_deg`, `angle_deg_2`: `0..180`; `mirror` (opcional): `bool` | Em `"auto"`, `vSensorTask` volta a alimentar `angleQueue`; em `"manual"`, fixa `angle_deg` (Servo 1) e `angle_deg_2` (Servo 2) independentemente. |
+| `servo_calibration` | `{"type":"servo_calibration","action":"start"\|"set"\|"confirm"\|"cancel"\|"reset","angle_deg":90.0}` | `action`: string; `angle_deg` (`0..180` quando `action=="set"`) | Controla a calibração guiada de 4 etapas (`s1_max` -> `s1_min` -> `s2_max` -> `s2_min`) quando `ENABLE_SERVO_CALIBRATION == 1`. |
 | `ping` | `{"type":"ping","client_ts":1730000123456}` | `client_ts`: inteiro ms | Responde imediatamente com `pong` e renova heartbeat do Dead-Man Switch. |
 
 ---
@@ -164,15 +180,15 @@ Todos os endpoints respondem `application/json; charset=utf-8` com `Cache-Contro
 | Método e Rota | Finalidade | Request / Response |
 | :--- | :--- | :--- |
 | `GET /api/v1/status` | Snapshot JSON completo para polling, boot inicial ou diagnóstico sem WebSocket. | Retorna objeto compatível com o frame `telemetry` acrescido de metadados de rede (`ap_ssid`, `ap_ip`, `sta_connected`, `sta_ip`, `mdns`). |
-| `GET /api/v1/config` | Lê configuração persistida/atual do sistema. | Retorna `{"wifi":{"ap_ssid":"FirmezaTotal-AP","sta_enabled":false,"sta_ssid":""},"motors":{"default_speed":100},"servo":{"mode":"auto","invert":true,"mirror":true}}`. |
-| `POST /api/v1/config` | Atualiza parâmetros de Wi-Fi STA/AP, `default_speed`, `servo.mode`, `servo.invert` e `servo.mirror`. | Aceita JSON parcial ou completo com os campos acima; aplica em runtime e persiste em NVS (`Preferences`), retornando `200 OK` com a config efetiva. Alteração de credenciais Wi-Fi pode agendar reconexão/restart controlado. |
+| `GET /api/v1/config` | Lê configuração persistida/atual do sistema. | Retorna `{"wifi":{"ap_ssid":"FirmezaTotal-AP","sta_enabled":false,"sta_ssid":""},"motors":{"default_speed":100},"servo":{"mode":"auto","angle_deg":90,"angle_deg_2":90,"invert":false,"mirror":true,"s1_min_deg":180,"s1_max_deg":70,"s2_min_deg":90,"s2_max_deg":130,"calibrated":false,"calibration_enabled":true}}`. |
+| `POST /api/v1/config` | Atualiza parâmetros de Wi-Fi STA/AP, `default_speed`, `servo.mode`, ângulos manuais, `invert`, `mirror` e limites `s1_min_deg`..`s2_max_deg`. | Aceita JSON parcial ou completo com os campos acima; aplica em runtime e persiste em NVS (`Preferences`), retornando `200 OK` com a config efetiva. Alteração de credenciais Wi-Fi pode agendar reconexão/restart controlado. |
 | `POST /api/v1/estop` | Parada de emergência redundante via HTTP (fallback caso o WebSocket esteja congestionado). | Sem body obrigatório; aciona `estopRequested = true` imediatamente e retorna `200 OK` com `{"ok":true,"speed_a":0,"speed_b":0}`. |
 
 ---
 
 ## 4. Interfaces Internas C++ / FreeRTOS para Futura Integração em `src/main.cpp`
 
-A camada web será adicionada ao firmware preservando determinismo de barramento I2C e proteção contra watchdog (`WDT_TIMEOUT_SECONDS = 10`).
+A camada web será adicionada ao firmware preservando determinismo de barramento I2C e proteção contra watchdog (`WDT_TIMEOUT_SECONDS = 20`).
 
 ### 4.1 Isolamento de Núcleos (Core Pinning)
 
@@ -238,7 +254,7 @@ Quando a interface web operar em fallback **USB WebSerial** (`115200` baud, `8N1
 | `routine(rodas, s)` | `tr <s>\n` | Omissão de `s` usa `MOTOR_STEERING_SPEED` (`255`). |
 | `status` | `p\n` | Imprime `[Motor] Status: A=..., B=... \| Vel padrao=...`. |
 
-Comandos auxiliares preservados para console serial: `w [0-255]`, `s [0-255]`, `a [0-255]`, `d [0-255]`, `ma <-255..255>`, `mb <-255..255>`, `h` / `?`.
+Comandos auxiliares preservados para console serial: `w [0-255]`, `s [0-255]`, `a [0-255]`, `d [0-255]`, `ma <-255..255>`, `mb <-255..255>`, `cal [start|<0..180>|ok|cancel|reset|status]` (quando `ENABLE_SERVO_CALIBRATION == 1`), `h` / `?`.
 
 ---
 

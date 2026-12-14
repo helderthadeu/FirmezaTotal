@@ -34,25 +34,27 @@ test/
 Podem ser validados sem sensores físicos quando extraídos para funções/headers em `include/` ou `lib/`:
 
 - **`MatrixToFSensor::robustMinDistance()` (`src/main.cpp`)**:
-  - Rejeitar quadros com menos de `TOF_MIN_ACTIVE_ZONES` (`2`) zonas válidas, retornando `TOF_MAX_DIST_MM` (`220.0f`).
-  - Aceitar apenas `target_status` em `{5, 6, 9, 10}` com `nb_target_detected > 0`.
-  - Ordenar as distâncias e calcular a média dos índices `1..min(count, 4) - 1`, descartando o outlier mais próximo (`vals[0]`).
-- **Mapeamento e Suavização do Servo (`src/main.cpp`)**:
-  - Conversão linear de `0..220 mm` para `10.0°..170.0°` (~`8°/cm`), respeitando `bridgeIsServoInverted()`.
+  - Substituir zonas inválidas (`target_status` fora de `{5, 6, 9, 10}` ou `nb_target_detected == 0`) por `TOF_MAX_DIST_MM` (`50.0f`).
+  - Limitar cada medição à faixa ativa `[0.0f, 50.0f] mm` (referência de solo plano `TOF_GROUND_REF_MM = 25.0f`).
+  - Ordenar os `16` pontos e calcular a média aparada das 12 zonas centrais (`vals[2..13]`), descartando 2 outliers baixos e 2 altos.
+- **Mapeamento, Calibração Independente e Suavização dos Servos (`src/main.cpp`)**:
+  - Normalização linear de `0..50 mm` para altura `0..1`, respeitando `bridgeIsServoInverted()`.
   - Filtro EMA com `SERVO_SMOOTH_ALPHA = 0.85f`.
-  - Espelhamento do Servo 2 via `computeServo2Angle(deg1, mirror)` (`180.0f - deg1` quando `true`).
+  - Interpolação independente por servo (`lerpClampedAngle`) entre limites calibrados (`S1: 180°..70°`, `S2: 90°..130°`), além de espelhamento manual via `computeServo2Angle(deg1, mirror)` (`180.0f - deg1` quando `true`).
+  - Máquina de estados de calibração em 4 etapas (`s1_max -> s1_min -> s2_max -> s2_min`), confirmação, cancelamento, reset e persistência na NVS.
   - Conversão ângulo (`0..180°`) -> largura de pulso (`600..2400 µs`) -> ticks de 12 bits (`0..4095` a `50 Hz`).
   - Lockout dinâmico: `clamp(500 - (int)(4.5f * speedKmh), 20, 500)`.
 - **Modelo Longitudinal do Motor A (`SPEED_CALC_SOURCE_MOTOR`, `src/main.cpp`)**:
   - Zona morta abaixo de `MOTOR_SPEED_DEADZONE_PWM` (`45`), saturação em `MOTOR_SPEED_MAX_KMH` (`12.5 km/h` em PWM `255`) e transição entre constantes de tempo (`0.45 s` aceleração, `0.30 s` desaceleração, `0.15 s` frenagem reversa).
-- **Ponte e Sanitização (`src/app_bridge.cpp`)**:
-  - Clamping de `motor_default_speed` (`0..255`) e `servo_manual_angle_deg` (`0..180°`, tratando `NaN`), fallback de `ap_ssid` vazio para `"FirmezaTotal-AP"` e prioridade de `bridgeTriggerEstop()` (`xQueueSendToFront` + `g_estopRequested`).
+- **Ponte, Sanitização e WebSerial JSON (`src/app_bridge.cpp`, `src/web_server.cpp`)**:
+  - Clamping de `motor_default_speed` (`0..255`) e ângulos (`servo_manual_angle_deg`, `servo2_manual_angle_deg`, `s1_min..s2_max` em `0..180°`, tratando `NaN`), fallback de `ap_ssid` vazio para `"FirmezaTotal-AP"` e prioridade de `bridgeTriggerEstop()` (`xQueueSendToFront` + `g_estopRequested`).
+  - Parsing e resposta de comandos JSON via `webServerHandleSerialJsonLine()`.
 
 ### 2. Testes de Integração e Bancada no ESP32 (`pio test -e esp32dev`)
 
 Executados diretamente na placa conectada via USB:
 
-- **Barramento I2C (`100 kHz`, `GPIO 21/22`)**: confirmação de ACK em `0x29` (`VL53L5CX`) e `0x40` (`PCA9685`) e execução segura de `i2cBusRecover()`.
+- **Barramento I2C (`100 kHz`, `GPIO 21/22`)**: confirmação de ACK em `0x29` (`VL53L5CX`) e `0x40` (`PCA9685`), execução segura de `i2cBusRecover()` e backoff exponencial até `12000 ms` (`TOF_MAX_STALE_BACKOFF_MS`) sem disparo do Watchdog (`20 s`).
 - **Proteções de Motores**:
   - Pulso de partida (*kick-start*) de `180 PWM` por `80 ms` no Motor A com interrupção imediata se `g_estopRequested` for ativado.
   - Corte térmico do Motor B após `3000 ms` contínuos (`MOTOR_STEER_MAX_HOLD_MS`) e bloqueio de reenergização no mesmo sentido até zerar/inverter.
