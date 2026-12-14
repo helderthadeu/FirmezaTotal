@@ -1,46 +1,59 @@
+# Diretório `lib/` — Bibliotecas Privadas do Projeto
 
-This directory is intended for project specific (private) libraries.
-PlatformIO will compile them to static libraries and link into the executable file.
+Este diretório é destinado a bibliotecas privadas específicas do projeto **FirmezaTotal**. O PlatformIO compila automaticamente cada subdiretório encontrado aqui como uma biblioteca estática e a vincula ao firmware por meio do *Library Dependency Finder* (LDF).
 
-The source code of each library should be placed in a separate directory
-("lib/your_library_name/[Code]").
+---
 
-For example, see the structure of the following example libraries `Foo` and `Bar`:
+## Estado Atual
 
-|--lib
-|  |
-|  |--Bar
-|  |  |--docs
-|  |  |--examples
-|  |  |--src
-|  |     |- Bar.c
-|  |     |- Bar.h
-|  |  |- library.json (optional. for custom build options, etc) https://docs.platformio.org/page/librarymanager/config.html
-|  |
-|  |--Foo
-|  |  |- Foo.c
-|  |  |- Foo.h
-|  |
-|  |- README --> THIS FILE
-|
-|- platformio.ini
-|--src
-   |- main.c
+Atualmente, **não há bibliotecas privadas locais** em `lib/`. Todo o código do projeto está organizado em `include/` e `src/`, enquanto as bibliotecas de terceiros são gerenciadas declarativamente em `platformio.ini` (`lib_deps`) e baixadas automaticamente para `.pio/libdeps/esp32dev/`.
 
-Example contents of `src/main.c` using Foo and Bar:
+---
+
+## Inventário de Dependências Externas (`platformio.ini`)
+
+### Bibliotecas gerenciadas via `lib_deps`
+
+| Biblioteca | Versão (`platformio.ini`) | Uso no Firmware (`src/`) |
+| :--- | :--- | :--- |
+| `adafruit/Adafruit PWM Servo Driver Library` | `@ ^3.0.1` | Driver I2C do controlador PWM **PCA9685** (`0x40`, `50 Hz`, 12 bits) usado por `ServoController` para os canais 0 e 1. |
+| `sparkfun/SparkFun VL53L5CX Arduino Library` | `@ ^1.0.3` | Driver I2C e upload do firmware interno do sensor ToF **VL53L5CX** (`0x29`, matriz 4x4 a `15 Hz`) usado por `MatrixToFSensor`. |
+| `esp32async/AsyncTCP` | `@ ^3.6.1` | Camada TCP assíncrona base exigida pelo servidor web no ESP32. |
+| `esp32async/ESPAsyncWebServer` | `@ ^3.12.1` | Servidor HTTP estático (`LittleFS` em `web/`), endpoints REST `/api/v1/*` e servidor WebSocket `/ws` em `src/web_server.cpp`. |
+| `bblanchon/ArduinoJson` | `@ ^7.4.3` | Serialização e deserialização JSON v1 dos frames `telemetry`, `event`, `ack`, `pong`, configurações NVS e comandos de controle. |
+
+### Bibliotecas nativas do framework Arduino-ESP32 utilizadas
+
+- `Wire`: comunicação I2C a `100 kHz` (`GPIO 21` SDA / `GPIO 22` SCL) e rotina `i2cBusRecover()`.
+- `WiFi` e `ESPmDNS`: gerenciamento de SoftAP (`FirmezaTotal-AP`), STA opcional (`WIFI_AP_STA`) e hostname `firmeza.local`.
+- `LittleFS`: montagem da partição de arquivos estáticos gravada a partir de `web/` (`data_dir = web`).
+- `Preferences`: persistência NVS no namespace `"firmeza"` em `src/app_bridge.cpp`.
+- `esp_task_wdt`, `esp_timer` e `esp_system`: Watchdog (`10 s`), captura de timestamp em microssegundos para encoder e diagnóstico de motivo de reset (`esp_reset_reason()`).
+
+---
+
+## Como Adicionar uma Biblioteca Privada em `lib/`
+
+Use `lib/` quando precisar:
+1. **Aplicar patch ou manter um fork congelado** de uma dependência externa (por exemplo, uma versão ajustada da biblioteca `SparkFun VL53L5CX` sem acesso à internet).
+2. **Modularizar componentes de hardware do FirmezaTotal** para reutilização e testes unitários isolados — por exemplo, extrair `MatrixToFSensor`, `ServoController`, `MotorController` ou um futuro driver CAN/telemetria de `src/main.cpp` para módulos independentes.
+
+### Estrutura esperada pelo PlatformIO
+
+```text
+lib/
+├── README
+└── nome_da_biblioteca/
+    ├── library.json        # Opcional (metadados, dependências e flags de build)
+    └── src/
+        ├── MinhaLib.h
+        └── MinhaLib.cpp
 ```
-#include <Foo.h>
-#include <Bar.h>
 
-int main (void)
-{
-  ...
-}
+### Exemplo de uso no firmware
 
+```cpp
+#include <MinhaLib.h>
 ```
 
-The PlatformIO Library Dependency Finder will find automatically dependent
-libraries by scanning project source files.
-
-More information about PlatformIO Library Dependency Finder
-- https://docs.platformio.org/page/librarymanager/ldf.html
+> **Boas práticas:** caso faça *override* local de uma biblioteca listada em `platformio.ini`, remova ou comente a entrada correspondente em `lib_deps` para evitar conflitos de símbolos duplicados no linker. Para detalhes do LDF, consulte a documentação oficial: https://docs.platformio.org/page/librarymanager/ldf.html

@@ -1,191 +1,368 @@
 # FirmezaTotal
 
-Firmware para ESP32 que acompanha objetos com um sensor de distancia ToF VL53L5X e aciona dois servos sincronizados (com suporte a espelhamento) por meio de um controlador PCA9685.
+Sistema embarcado para ESP32 (`esp32dev`, Arduino + FreeRTOS) que integra sensoriamento de distância por matriz Time-of-Flight (**VL53L5CX** 4x4), acionamento de **dois servos sincronizados/espelhados** via **PCA9685**, controle de tração e direção via **Motor Shield L293D/L293DD**, e um **cockpit web 100% offline** gravado em **LittleFS** (`web/`) com telemetria a **15 Hz** por WebSocket, API HTTP REST e fallback via **USB WebSerial**.
 
-## Principais funcionalidades
+---
 
-- Leitura de distancia em uma matriz de 4x4 zonas do VL53L5X.
-- Identificacao do objeto valido mais proximo, considerando os status de medicao 5 e 9.
-- Ignora objetos a 1 metro ou mais.
-- Conversao da coluna detectada em um angulo de servo:
-  - coluna 0: 45 graus
-  - coluna 1: 75 graus
-  - coluna 2: 105 graus
-  - coluna 3: 135 graus
-- Controle de dois servos de 0 a 180 graus usando o PCA9685 nos canais 0 (Servo 1) e 1 (Servo 2, espelhado por padrao via `180° - angulo`).
-- Comunicacao I2C compartilhada com mutex do FreeRTOS.
-- Tarefas independentes para leitura do sensor e acionamento do servo, fixadas no core 1 do ESP32.
-- Delay de bloqueio ajustado pela velocidade do veiculo, de 500 ms parado a 20 ms em velocidades altas.
-- Mensagens de inicializacao, deteccao e falha de hardware no monitor serial.
+## Principais Funcionalidades
 
-> **Estado atual da telemetria:** a variavel `currentVehicleSpeedKmH` existe para receber a velocidade do veiculo, mas ainda e inicializada e mantida em `0 km/h`. A integracao CAN ou outra fonte de telemetria precisa ser implementada separadamente.
+- **Sensoriamento ToF 4x4 a 15 Hz (`VL53L5CX` @ `0x29`)**:
+  - Leitura das 16 zonas de distância, filtrando apenas medições válidas (`target_status` em `{5, 6, 9, 10}` e `nb_target_detected > 0`).
+  - Rejeição de ruído de pixel único (`TOF_MIN_ACTIVE_ZONES = 2`) e cálculo de distância mínima robusta (`robustMinDistance()`), descartando o outlier mais próximo.
+  - Recuperação automática de módulo e barramento I2C (`i2cBusRecover`) após 5 erros consecutivos (`TOF_MAX_ERRORS`) ou 1500 ms sem novos frames (`TOF_STALE_MS`).
+- **Controle Duplo de Servos (`PCA9685` @ `0x40`)**:
+  - Acionamento simultâneo dos canais **0** (Servo 1) e **1** (Servo 2) sob um único lock do barramento I2C.
+  - Mapeamento linear em tempo real da faixa ativa **`0..220 mm`** para **`10°..170°`** (`160°` úteis, ~`8°/cm`), com inversão configurável em runtime (`servo.invert`, padrão `true`) e filtro exponencial EMA (`SERVO_SMOOTH_ALPHA = 0.85`).
+  - Espelhamento do Servo 2 configurável em runtime (`servo.mirror`, padrão `true`: `180° - ângulo`), alternância entre modo **Automático (ToF)** e **Manual (`0°..180°`)**, e detecção automática de queda de tensão/reset de prescaler no PCA9685.
+- **Tração e Direção DC (`Motor Shield L293D/L293DD`)**:
+  - Canal A para tração traseira (PWM 400 Hz, com pulso de partida *kick-start* de `180 PWM` por `80 ms` para vencer o atrito estático).
+  - Canal B para atuador DC de direção dianteira, com **proteção térmica automática** após `3000 ms` contínuos em *hold*.
+  - Rotinas de diagnóstico não-bloqueantes (`t`/`test` e `tr`/`rodas`), **Dead-Man Switch** de `500 ms` no WebSocket e **E-Stop atômico** (`g_estopRequested`).
+- **Estimativa de Velocidade e Lockout Dinâmico (`ENABLE_SPEED_CALC`)**:
+  - Quando desativado (`0`, padrão), o servo opera com delay de lockout fixo em `20 ms`.
+  - Quando ativado (`1`), calcula a velocidade em `km/h` pelo modelo longitudinal de aceleração do Motor A (`SPEED_CALC_SOURCE_MOTOR = 1`) ou por encoder ótico no `GPIO 34` (`SPEED_CALC_SOURCE_ENCODER = 0`), ajustando dinamicamente o lockout entre `500 ms` (parado) e `20 ms` (alta velocidade).
+- **Cockpit Web Offline + Persistência NVS**:
+  - Interface web responsiva servida diretamente da flash do ESP32 (`LittleFS`), sem dependência de CDNs externas.
+  - Modos de operação: **Wi-Fi WebSocket** (`ws://192.168.4.1/ws` ou `firmeza.local`), **USB WebSerial** (`115200` baud) e **Simulador Local** (*Digital Twin* fiel ao firmware).
+  - Configurações de SoftAP, Wi-Fi STA, velocidade padrão e parâmetros do servo persistidas na NVS do ESP32 (`Preferences`, namespace `"firmeza"`).
 
-## Hardware necessario
+---
 
-- Placa ESP32 compativel com o ambiente `esp32dev`.
-- Sensor de distancia VL53L5X.
-- Driver PWM PCA9685.
-- Dois servos compativeis com sinal de 50 Hz.
-- ESP8266 Motor Shield (NodeMCU ESP-12E L293D/L293DD), conectado por jumpers (opcional para tracao com motores DC).
-- Fonte de alimentacao adequada para o servo e bateria/fonte dedicada para os motores DC (`VM`).
-- Cabos/jumpers para conexao I2C, sinais do Motor Shield e GND comum entre os modulos.
+## Arquitetura Dual-Core (FreeRTOS) e Watchdog
 
-### Conexoes I2C
+O firmware isola a pilha de rede das tarefas de tempo real e do barramento I2C entre os dois núcleos do ESP32:
 
-| Sinal | ESP32 |
-| --- | --- |
-| SDA | GPIO 21 |
-| SCL | GPIO 22 |
-| GND | GND comum |
+| Núcleo | Tarefas / Componentes | Stack / Prioridade | Responsabilidade |
+| :--- | :--- | :--- | :--- |
+| **Core 1** | `vSensorTask` | `8192 B` / Prio `1` | Inicialização, leitura a 15 Hz e recuperação do VL53L5CX; publica ângulo filtrado em `angleQueue` (modo `auto`) e atualiza `TelemetrySnapshot`. |
+| **Core 1** | `vServoTask` | `4096 B` / Prio `2` | Reconexão do PCA9685, arbitragem `AUTO`/`MANUAL`, escrita atômica nos canais 0 e 1, cálculo de `pulse_us`/`ticks` e aplicação de lockout. |
+| **Core 1** | `vMotorControlTask` | `4096 B` / Prio `1` | Dona exclusiva do `MotorController`; processa `g_estopRequested`, Serial (`115200`), `motorCommandQueue`, Dead-Man Switch (500 ms) e timeout térmico (3000 ms). |
+| **Core 1** | `vSpeedCalculationTask` | `4096 B` / Prio `1` | Opcional (`ENABLE_SPEED_CALC = 1`); integra velocidade estimada do Motor A (20 Hz) ou pulsos do encoder (`GPIO 34`, 250 ms). |
+| **Core 0** | `AsyncWebServer` + `AsyncWebSocket` + `vWebTelemetryTask` | `6144 B` / Prio `1` | Wi-Fi SoftAP/STA, mDNS (`firmeza.local`), LittleFS, endpoints REST `/api/v1/*`, `/ws` e broadcast de telemetria (~15 Hz / `67 ms`), eventos assíncronos e reload Wi-Fi (debounce `450 ms`). |
 
-O firmware usa a frequencia I2C de 100 kHz para maior imunidade a ruido na protoboard. O PCA9685 deve estar no endereco `0x40`, que e o endereco padrao usado pelo codigo. O endereco do VL53L5X depende da placa/modulo utilizado e deve estar configurado para nao conflitar no barramento.
+### Sincronização e Confiabilidade
 
-Os servos devem ser conectados aos canais **0** (Servo 1) e **1** (Servo 2) do PCA9685. Por padrao, o Servo 2 opera espelhado (`180° - angulo` do Servo 1, configuravel na interface web). A alimentacao dos servos deve ser fornecida por uma fonte externa adequada (`5 V` a `6 V` nos bornes `V+` / `GND` do PCA9685) dimensionada para o pico de corrente simultaneo dos dois servos, mantendo o GND comum ao ESP32.
+- **Ponte Core 0 <-> Core 1 (`include/app_bridge.h`, `src/app_bridge.cpp`)**:
+  - `TelemetrySnapshot` e `SystemConfig` protegidos por spinlocks (`portMUX_TYPE` `telemetryMux` e `configMux`) para cópia rápida sem bloquear I/O.
+  - `motorCommandQueue` (`8` slots `MotorCmd`): unifica comandos vindos do WebSocket, HTTP e Serial; `CMD_ESTOP` é inserido na frente da fila via `xQueueSendToFront`.
+  - `webEventQueue` (`12` slots `WebEvent`): fila de eventos assíncronos (`info`, `warn`, `error`) drenada pelo `vWebTelemetryTask` para os clientes WebSocket.
+  - **Regra de I2C**: Nenhuma callback HTTP/WS do Core 0 acessa `Wire`, `tofSensor` ou `servoCtrl` diretamente; o barramento I2C (`100 kHz`) pertence exclusivamente ao Core 1 sob `i2cMutex`.
+- **Task Watchdog Timer (TWDT)**: configurado para **`10 s`** (`WDT_TIMEOUT_SECONDS = 10`, superior ao upload de firmware do VL53L5CX que leva ~1–3 s), com reset explícito em todas as loops de espera e rotinas.
+- **Diagnóstico de Reset**: verifica `esp_reset_reason()` no boot, alertando explicitamente em caso de `ESP_RST_BROWNOUT` ou `ESP_RST_TASK_WDT` e reportando o motivo na telemetria.
 
-### Conexoes do Motor Shield (ESP8266 L293D via jumpers)
+---
 
-> **Importante:** nao encaixe o ESP32 diretamente no soquete do Motor Shield do ESP8266, pois a pinagem e diferente e pode causar curto-circuito. Utilize jumpers para conectar apenas os pinos necessarios.
+## Hardware Necessário e Ligações Elétricas
+
+### Componentes
+
+- Placa **ESP32** compatível com o ambiente `esp32dev`.
+- Sensor de distância ToF **VL53L5CX** (matriz 4x4, endereço I2C `0x29`).
+- Driver PWM **PCA9685** de 16 canais e 12 bits (endereço I2C `0x40`).
+- **Dois servos** compatíveis com sinal PWM de `50 Hz` (`600..2400 µs`).
+- **ESP8266 Motor Shield (DOIT NodeMCU ESP-12E L293D/L293DD)** conectado via jumpers.
+- Fonte externa dedicada de **`5 V` a `6 V`** para os servos (`V+`/`GND` do PCA9685), dimensionada para o pico simultâneo dos dois servos.
+- Bateria/fonte dedicada para os motores DC (`VM`/`GND` do Motor Shield).
+- *(Opcional)* Encoder ótico no `GPIO 34` com resistor pull-up externo de `10 kΩ` para `3V3` (quando `ENABLE_SPEED_CALC = 1` e `SPEED_CALC_SOURCE = SPEED_CALC_SOURCE_ENCODER`).
+- Cabos/jumpers garantindo **GND comum** entre ESP32, sensores, driver PWM, Motor Shield e fontes.
+
+### Conexões I2C (`100 kHz`)
+
+| Sinal | Pino ESP32 | Dispositivos no Barramento | Observação |
+| :--- | :--- | :--- | :--- |
+| `SDA` | `GPIO 21` | `VL53L5CX (0x29)` e `PCA9685 (0x40)` | Pull-ups I2C para `3V3`; clock de `100 kHz` para maior imunidade a ruído. |
+| `SCL` | `GPIO 22` | `VL53L5CX (0x29)` e `PCA9685 (0x40)` | Recuperação automática por 9 pulsos de clock + STOP (`i2cBusRecover`). |
+| `LPn` *(opcional)* | `TOF_LPN_PIN` (`-1`) | `VL53L5CX` | Desabilitado por padrão (`-1`); pode ser associado a um GPIO para reset por hardware. |
+| `GND` | `GND` | Todos os módulos | Referência comum obrigatória. |
+
+### Servos no PCA9685 (`0x40`)
+
+- **Canal `0` (`TARGET_SERVO_CHANNEL`)**: Servo 1 (principal).
+- **Canal `1` (`TARGET_SERVO_CHANNEL_2`)**: Servo 2 (por padrão espelhado: `180° - ângulo` do Servo 1; configurável na interface web).
+- **Sinal PWM**: `50 Hz` (`SERVO_FREQ`), largura de pulso de `600 µs` (`0°`) a `2400 µs` (`180°`), resolução de 12 bits (`0..4095` ticks), oscilador interno configurado em `27 MHz`.
+- **Alimentação dos servos**: conecte uma fonte externa regulada de `5 V` a `6 V` nos bornes `V+` / `GND` do PCA9685 (nunca alimente os servos pelo regulador `3V3` do ESP32 para evitar resets por *brownout*).
+
+### Conexões do Motor Shield (ESP8266 L293D/L293DD via jumpers)
+
+> **Importante:** **Não encaixe** o ESP32 diretamente no soquete do Motor Shield do ESP8266, pois a pinagem é incompatível e pode causar curto-circuito. Utilize jumpers apenas para os sinais necessários.
 
 #### Sinais de controle (ESP32 -> Motor Shield)
 
-> Mapeamento validado na bancada para esta placa DOIT L293DD preta (com `CA`/`CB` cruzados em relacao a `PWMA`/`PWMB`):
+Mapeamento validado na bancada para a placa **DOIT L293DD preta** (com `CA`/`CB` cruzados em relação a `PWMA`/`PWMB`):
 
-| Funcao no firmware | Pino no Motor Shield | ESP32 |
-| --- | --- | --- |
-| Tracao traseira — Velocidade (`Motor A`) | `D2` (`PWMB`) | `GPIO 27` |
-| Tracao traseira — Direcao (`Motor A`) | `D3` (`CA`) | `GPIO 26` |
-| Direcao dianteira — Velocidade (`Motor B`) | `D1` (`PWMA`) | `GPIO 25` |
-| Direcao dianteira — Lado (`Motor B`) | `D4` (`CB`) | `GPIO 33` |
+| Função no Firmware | Canal / Pino no Shield | Pino ESP32 | Canal LEDC (`400 Hz`, 8 bits) |
+| :--- | :--- | :--- | :--- |
+| **Motor A** — Tração traseira (Velocidade) | `D2` (`PWMB`) | `GPIO 27` | Canal LEDC `0` |
+| **Motor A** — Tração traseira (Sentido) | `D3` (`CA`) | `GPIO 26` | Digital (`HIGH` = frente, `LOW` = ré) |
+| **Motor B** — Direção dianteira (Velocidade) | `D1` (`PWMA`) | `GPIO 25` | Canal LEDC `1` |
+| **Motor B** — Direção dianteira (Lado) | `D4` (`CB`) | `GPIO 33` | Digital (`LOW` = esquerda, `HIGH` = direita) |
 
-> Evite `GPIO 21`/`GPIO 22` (barramento I2C) e `GPIO 34-39` (somente entrada; `GPIO 34` e reservado para o encoder quando `ENABLE_SPEED_CALC` estiver ativo).
+> Evite `GPIO 21`/`GPIO 22` (barramento I2C) e `GPIO 34–39` (pinos somente entrada sem pull-up interno; `GPIO 34` é reservado ao encoder).
 
-#### Alimentacao e motores DC
+#### Alimentação e ligações dos motores DC
 
-- **GND comum:** interligue um pino `GND` do Motor Shield ao `GND` do ESP32 e das demais fontes. Todos os pinos `GND` do shield sao interligados internamente; uma vez estabelecido o `GND` comum, os demais pinos `GND` nao precisam ser ligados.
-- **Alimentacao logica do shield (`3V3` e `VIN`):** esta versao do shield nao possui regulador interno. Interligue o pino `3V3` do ESP32 ao pino `3V3` do shield (para alimentar o circuito inversor de direcao) e mantenha `VIN` alimentado com `5 V` separados (ou feche o jumper `VM-VIN` apenas quando `VM <= 9 V`, ex.: `7,2 V` regulados; mantenha o pino `VIN` do ESP32 desconectado do shield).
-- **Motores DC (`VM` / `GND`):** ligue a bateria/fonte dos motores nos bornes `VM` (`+`) e `GND` (`-`) do shield.
-- **Jumper `VM-VIN`:** **remova o jumper `VM-VIN`** se `VM` for maior que `9 V` (ex.: `12 V`), alimentando `VIN` do shield separadamente com `5 V` e mantendo o `VIN` do ESP32 isolado.
-- **Saidas dos motores (conforme ligacao atual na bancada):**
-  - **Bornes de tracao (`PWMB`/`CA`):** motor DC de tracao traseira (frente e re).
-  - **Bornes de direcao (`PWMA`/`CB`):** motor DC de direcao dianteira (atuador de 2 fios, vermelho e preto; nao e motor de passo nem servo de 3 fios, portanto nao deve ser ligado ao PCA9685).
-  - **Servos de 3 fios (se utilizados):** conectados nos canais 0 (Servo 1) e 1 (Servo 2) do PCA9685.
+- **GND comum**: interligue um pino `GND` do Motor Shield ao `GND` do ESP32 e das demais fontes (todos os `GND` do shield são ligados internamente).
+- **Alimentação lógica do shield (`3V3` e `VIN`)**: esta versão do shield não possui regulador interno. Interligue o `3V3` do ESP32 ao `3V3` do shield (para alimentar o circuito inversor de direção) e mantenha `VIN` alimentado com `5 V` separados (ou feche o jumper `VM-VIN` apenas quando `VM <= 9 V`, ex.: `7,2 V` regulados; mantenha o pino `VIN` do ESP32 desconectado do shield).
+- **Motores DC (`VM` / `GND`)**: conecte a bateria/fonte dos motores nos bornes `VM` (`+`) e `GND` (`-`) do shield.
+- **Jumper `VM-VIN`**: **remova o jumper `VM-VIN`** se `VM` for maior que `9 V` (ex.: `12 V`), alimentando `VIN` do shield separadamente com `5 V` e mantendo o `VIN` do ESP32 isolado.
+- **Saídas dos motores**:
+  - **Bornes de tração (`PWMB`/`CA`)**: motor DC de tração traseira (frente e ré).
+  - **Bornes de direção (`PWMA`/`CB`)**: atuador DC de direção dianteira de 2 fios (não é motor de passo nem servo de 3 fios; não conectar ao PCA9685).
 
-#### Comandos de teste dos motores via Serial
+---
 
-Com `ENABLE_MOTORS = 1`, o monitor serial (115200 baud) aceita comandos manuais (`w`, `s`, `a`, `d`, `c`, `x`, `ma`, `mb`, `m`, `v`, `p`, `h`) e duas rotinas de teste:
+## Lógica de Sensoriamento ToF, Servos e Velocidade
 
-- `t` ou `test [0-255]`: rotina completa usando o Canal A para tracao (padrao PWM `100`, com pulso breve de partida `MOTOR_A_KICK_MS` de `80 ms` em `180` para vencer o atrito estatico no chao: frente 3 s, re 3 s, para 0,5 s) e o Canal B para direcao (padrao PWM `255`: direita 1 s, centro 0,5 s, esquerda 1 s e encerra).
-- `tr` ou `rodas [0-255]`: teste isolado das rodas dianteiras no Canal B (pulso positivo 0,8 s, pausa 1,5 s para observar retorno ao centro, pulso negativo 0,8 s, pausa 1,5 s e encerra; padrao PWM `255`).
-- **Parada de emergencia e protecao termica:** enviar `x`, `0` ou `Espaco` interrompe imediatamente as rotinas `t` e `tr`; em comandos manuais de direcao (`a`/`d`/`mb`/`m`), o Motor B e desenergizado automaticamente apos `3 s` (`MOTOR_STEER_MAX_HOLD_MS`) para evitar aquecimento em *stall*.
+### 1. Aquisição e Filtragem ToF (`MatrixToFSensor`)
 
-## Requisitos de software
+- Resolução `4x4` (`16` zonas) a `15 Hz`.
+- Zonas válidas exigem `nb_target_detected[i] > 0` e `target_status[i]` em `{5, 6, 9, 10}`. Zonas inválidas são publicadas como `null` (`-1` internamente).
+- As distâncias válidas são limitadas à faixa ativa `[0.0, 220.0] mm`.
+- Se houver menos de `2` zonas válidas (`TOF_MIN_ACTIVE_ZONES`), `robustMinDistance()` retorna `220.0 mm` (caminho livre), evitando disparos por ruído de 1 pixel.
+- Caso contrário, ordena as distâncias válidas em ordem crescente e calcula a média dos índices `1` até `min(count, 4) - 1`, descartando o menor valor (*outlier* mais próximo).
 
-- Windows, Linux ou macOS.
-- Visual Studio Code.
-- Extensao PlatformIO IDE.
-- Driver USB da placa ESP32, quando necessario.
-- Cabo USB capaz de transmitir dados.
+### 2. Mapeamento Distância -> Ângulo e Filtro EMA
 
-As bibliotecas abaixo sao instaladas automaticamente pelo PlatformIO:
+- Normalização linear na faixa de `20 cm` (`0..220 mm`):
+  - `t = clamp((220.0 - measuredDistMm) / 220.0, 0.0, 1.0)`
+  - Se `bridgeIsServoInverted()` for `true` (padrão): `t = 1.0 - t`.
+  - `rawAngle = 10.0 + t * 160.0` (faixa útil `10°..170°`, ~`8°/cm`).
+- Suavização exponencial (EMA):
+  - `filteredAngle = 0.85 * rawAngle + 0.15 * filteredAngle` (`SERVO_SMOOTH_ALPHA = 0.85`).
+- Modo **Manual**: `vSensorTask` continua lendo o ToF e atualizando a telemetria na UI normalmente, mas não publica em `angleQueue`; `vServoTask` aplica `servo_manual_angle_deg` (`0°..180°`).
+- **Servo 2**: recebe `computeServo2Angle(deg1, mirror)` -> `180.0 - deg1` quando `mirror == true`, ou `deg1` quando `false`.
 
-- `SparkFun VL53L5CX Arduino Library` `^1.0.3`
-- `Adafruit PWM Servo Driver Library` `^3.0.1`
-- `esp32async/AsyncTCP` `^3.6.1`
-- `esp32async/ESPAsyncWebServer` `^3.12.1`
-- `bblanchon/ArduinoJson` `^7.4.3`
+### 3. Estimativa de Velocidade e Lockout do Servo
 
-## Como executar
+Quando `ENABLE_SPEED_CALC == 0` (padrão atual), o delay de lockout entre atualizações do servo é fixo em `20 ms` (`SERVO_FIXED_DELAY_MS`). Quando `ENABLE_SPEED_CALC == 1`:
 
-1. Instale o Visual Studio Code e a extensao PlatformIO IDE.
-2. Clone ou abra este repositorio no Visual Studio Code.
-3. Conecte o ESP32 ao computador por USB.
-4. Confira as conexoes do VL53L5X, PCA9685 e servo.
-5. Abra o terminal na pasta do projeto.
-6. Compile o firmware:
+- **Lockout dinâmico**: `delayMs = clamp(500 - (int)(4.5f * speedKmh), 20, 500)`.
+- **Fonte 1 — Modelo longitudinal do Motor A (`SPEED_CALC_SOURCE_MOTOR = 1`, padrão quando habilitado)**:
+  - Amostragem a `20 Hz` (`50 ms`).
+  - Zona morta `45 PWM`, velocidade máxima estimada `12.5 km/h` em `PWM = 255`, constantes de tempo `tau_accel = 0.45 s`, `tau_decel = 0.30 s` e `tau_reverse_brake = 0.15 s`, zerando abaixo de `0.05 km/h`.
+- **Fonte 2 — Encoder ótico (`SPEED_CALC_SOURCE_ENCODER = 0`)**:
+  - Interrupção de borda de subida no `GPIO 34` com debounce de `200 µs`, `20` pulsos/revolução, diâmetro da roda `0.065 m` (`65 mm`) e janela de cálculo de `250 ms`.
+
+---
+
+## Controle de Motores, Proteções e Protocolo Serial (`115200` baud)
+
+### Mecanismos de Proteção
+
+| Proteção | Parâmetro / Limite | Comportamento |
+| :--- | :--- | :--- |
+| **Kick-Start (Motor A)** | `180 PWM` por `80 ms` (`MOTOR_A_KICK_MS`) | Aplicado apenas na partida a partir de `0` quando o alvo absoluto é `< 180`; monitora `g_estopRequested` a cada `20 ms`. |
+| **Proteção Térmica (Motor B)** | `3000 ms` (`MOTOR_STEER_MAX_HOLD_MS`) | Se o Motor B permanecer energizado continuamente por 3 s, `checkSteeringTimeout()` centraliza (`B=0`), ativa `steer_cutoff = true` e exige zerar ou inverter o sentido antes de reenergizar. |
+| **Dead-Man Switch (WebSocket)** | `500 ms` | Se o último comando ativo veio do WebSocket e passar > 500 ms sem `drive`/`ping` (ou se todos os clientes desconectarem), força `motorCtrl.stop()` e emite evento `warn`. |
+| **E-Stop Atômico** | `g_estopRequested` | Acionado via Serial (`x`, `0`, `stop`, `Espaço`), WebSocket (`estop`) ou HTTP (`POST /api/v1/estop`); interrompe rotinas, limpa `motorCommandQueue` e zera `A=0, B=0`. |
+
+### Comandos via Monitor Serial (`115200` baud, terminados por Enter)
+
+| Comando | Argumentos | Ação |
+| :--- | :--- | :--- |
+| `w [0-255]` | Opcional (usa `defaultSpeed`) | Move para frente (`Motor A = +spd`, centraliza `B = 0`). |
+| `s [0-255]` | Opcional (usa `defaultSpeed`) | Move para trás (`Motor A = -spd`, centraliza `B = 0`). |
+| `a [0-255]` | Opcional (padrão `255`) | Esterça à esquerda (`Motor B = -spd`). |
+| `d [0-255]` | Opcional (padrão `255`) | Esterça à direita (`Motor B = +spd`). |
+| `c` | — | Centraliza direção (`Motor B = 0`). |
+| `x` \| `0` \| `stop` | — | E-Stop: para ambos os motores (`A = 0, B = 0`) e limpa fila/rotinas. |
+| `v <0-255>` | Obrigatório | Define `defaultSpeed` da tração (`Motor A`). |
+| `ma <-255..255>` | Obrigatório | Controla apenas o Motor A. |
+| `mb <-255..255>` | Obrigatório | Controla apenas o Motor B. |
+| `m <A> <B>` | Obrigatórios (`-255..255`) | Controla simultaneamente Motor A e Motor B. |
+| `t` \| `test [spd]` | Opcional (usa `defaultSpeed`) | Executa rotina completa em 5 etapas: frente `3 s` -> ré `3 s` -> para `0,5 s` -> direita `1 s` -> centro `0,5 s` -> esquerda `1 s` -> para. |
+| `tr` \| `rodas [spd]` | Opcional (padrão `255`) | Executa rotina isolada de direção em 4 etapas: `+spd` `0,8 s` -> desligado `1,5 s` -> `-spd` `0,8 s` -> desligado `1,5 s`. |
+| `p` | — | Imprime status atual (`A`, `B` e `Vel padrao`). |
+| `h` \| `?` | — | Exibe a lista de comandos no Serial. |
+
+> Durante as rotinas `t` ou `tr`, enviar `'x'`, `'0'` ou `' '` (Espaço) pelo Serial — ou `estop` / `routine: "abort"` via Web — aborta imediatamente em ciclos de `50 ms`.
+
+---
+
+## Interface Web (Cockpit), Conectividade e APIs
+
+O diretório `web/` contém uma aplicação modular **ES Modules** pura (HTML5, CSS3, Canvas 2D), sem frameworks externos ou CDNs, gravada na partição **LittleFS** do ESP32.
+
+### Modos de Conexão e Acesso
+
+1. **Wi-Fi SoftAP (Padrão)**: conecte-se à rede **`FirmezaTotal-AP`** (aberta por padrão; configurável) e acesse `http://192.168.4.1` ou `http://firmeza.local` (mDNS). WebSocket em `ws://192.168.4.1/ws`.
+2. **Wi-Fi STA (Opcional)**: habilitável no modal **Configurações** (`WIFI_AP_STA`), permitindo acesso simultâneo pela rede local sem perder o SoftAP.
+3. **USB WebSerial (Fallback)**: disponível na barra **Conexão** (`115200` baud) para controle e diagnóstico via cabo USB sem Wi-Fi. Requer navegador baseado em Chromium em contexto seguro (`localhost` ou HTTPS).
+4. **Simulador Local (*Digital Twin* Offline)**: simula o VL53L5CX, filtro EMA, PCA9685 duplo, L293D (com kick-start e corte térmico de 3 s), rotinas e encoder a 15 Hz, com cenários `Onda Automática (C0↔C3)`, `Obstáculo Manual`, `Ruído 1 Pixel` e `Caminho Livre`.
+
+### Painéis do Cockpit
+
+- **Controle do Veículo**: joystick 2D (mouse/touch), D-pad (`W`/`A`/`S`/`D`/`C`), atalhos de teclado (`WASD`, Setas, `C`, `Espaço`/`X`), modo *Cruise* (travar comando), slider de velocidade padrão, medidores bidirecionais de PWM (com badge de *Kick-Start*), barra de proteção térmica da direção e botões de rotinas (`t`, `tr`, `Abortar`).
+- **Sensor ToF 4x4**: grade térmica 4x4 com distância em `mm` e status por célula, distância mínima robusta, contagem de zonas válidas, recuperações I2C e barra de proximidade (`0–220 mm`).
+- **Ação dos Servos**: mostrador semicircular Canvas para Servo 1 (CH0) e Servo 2 (CH1), exibição de ângulos, `pulse_us`, `ticks`, alvo bruto e lockout; alternância `Automático ToF` / `Manual`, switch de espelhamento do Servo 2, slider `0°–180°` e presets (`45°`, `75°`, `90°`, `105°`, `135°`).
+- **Telemetria Temporal & Sistema**: gráfico histórico (últimos `120` pontos) de distância ToF e ângulo do servo, velocidade (`km/h`), uptime, heap livre, motivo do último reset e clock I2C.
+- **Console de Eventos e Comandos**: log em tempo real (até `150` entradas) com filtro por `Todos`, `Comandos`, `Alertas / Erros` e `Informativos`.
+- **Modais de Conexão e Configurações**: troca entre Simulador / WebSocket / WebSerial e edição de SoftAP, STA, velocidade padrão, modo inicial, inversão e espelhamento dos servos (salvos na NVS via `/api/v1/config` ou em `localStorage` no modo Simulador).
+
+### Resumo dos Endpoints HTTP REST e WebSocket
+
+- **HTTP REST (porta `80`, `Cache-Control: no-store`)**:
+  - `GET /api/v1/status` — snapshot completo de telemetria + estado de rede (`ap_ssid`, `ap_ip`, `sta_connected`, `sta_ip`, `mdns`, `littlefs_ok`, `ws_clients`).
+  - `GET /api/v1/config` — lê configuração atual da NVS/runtime (`wifi`, `motors.default_speed`, `servo`).
+  - `POST /api/v1/config` — atualiza parcialmente ou totalmente as configurações, persiste na NVS e agenda reload Wi-Fi se credenciais mudarem (payload máximo `1536` bytes).
+  - `POST /api/v1/estop` — parada de emergência redundante via HTTP (`speed_a = 0, speed_b = 0`).
+- **WebSocket (`ws://<ip>/ws`, payload máximo `1024` bytes)**:
+  - **ESP32 -> Web**: `telemetry` (~15 Hz), `event` (`info`/`warn`/`error`), `pong`, `ack`.
+  - **Web -> ESP32**: `drive`, `estop`, `set_default_speed`, `routine` (`test` | `rodas` | `abort`), `servo` (`mode`, `angle_deg`, `mirror`), `ping`.
+
+> A especificação canônica completa de schemas JSON, faixas de valores e garantias FreeRTOS está documentada em [web-firmware-interfaces.md](file:///c:/Projetos/FirmezaTotal/.agents/rules/web-firmware-interfaces.md).
+
+---
+
+## Requisitos de Software, Compilação e Execução
+
+### Pré-requisitos
+
+- **Windows, Linux ou macOS**.
+- **Visual Studio Code** com a extensão **PlatformIO IDE** (ou PlatformIO Core CLI `pio`).
+- Driver USB adequado para a placa ESP32 (ex.: CP210x / CH340) e cabo USB de dados.
+
+### Dependências (`platformio.ini`)
+
+Instaladas automaticamente pelo PlatformIO durante a compilação:
+
+- `adafruit/Adafruit PWM Servo Driver Library @ ^3.0.1`
+- `sparkfun/SparkFun VL53L5CX Arduino Library @ ^1.0.3`
+- `esp32async/AsyncTCP @ ^3.6.1`
+- `esp32async/ESPAsyncWebServer @ ^3.12.1`
+- `bblanchon/ArduinoJson @ ^7.4.3`
+
+### Compilar e Gravar no ESP32
+
+1. Clone ou abra o repositório na pasta raiz (`FirmezaTotal`).
+2. Conecte o ESP32 via USB.
+3. Compile o firmware:
 
    ```bash
    pio run
    ```
 
-7. Grave o firmware e a interface web (`LittleFS` em `web/`) na placa:
+4. Grave **tanto o firmware quanto o sistema de arquivos `LittleFS` (`web/`)**:
 
    ```bash
    pio run --target upload
    pio run --target uploadfs
    ```
 
-   Se houver mais de uma porta serial, informe a porta manualmente, por exemplo:
+   Se houver mais de uma porta serial conectada, especifique a porta com `--upload-port`:
 
    ```bash
    pio run --target upload --upload-port COM3
    pio run --target uploadfs --upload-port COM3
    ```
 
-   Após gravar, conecte-se ao Wi-Fi `FirmezaTotal-AP` e acesse `http://192.168.4.1` ou `http://firmeza.local` (ou utilize o modo **WebSerial** via cabo USB a `115200` baud). Configuracoes de Wi-Fi AP/STA, velocidade padrao e inversao/modo do servo podem ser ajustadas diretamente no modal **Configuracoes** da interface web e sao persistidas na NVS do ESP32.
-
-8. Abra o monitor serial a 115200 baud:
+5. Abra o monitor serial a `115200` baud:
 
    ```bash
    pio device monitor --baud 115200
    ```
 
-Tambem e possivel executar a compilacao, o upload e o monitor pelos botoes da interface do PlatformIO no Visual Studio Code.
+### Testar o Cockpit Localmente sem ESP32 (Modo Simulador)
 
-## Comportamento durante a inicializacao
+Como o cockpit usa ES Modules (`<script type="module">`), sirva a pasta `web/` por HTTP local em vez de abrir `index.html` via `file://`:
 
-Ao iniciar, o firmware cria os recursos de sincronizacao do FreeRTOS e inicia duas tarefas:
-
-- `SensorTask`: inicializa o VL53L5X e publica novos angulos detectados.
-- `ServoTask`: inicializa o PCA9685, centraliza o servo em 90 graus e aplica os angulos recebidos.
-
-Se algum dispositivo nao for encontrado, a tarefa correspondente exibe uma mensagem de erro e tenta inicializar novamente a cada segundo.
-
-Mensagens esperadas no monitor serial incluem:
-
-```text
-VL53L5X Initialized.
-PCA9685 Initialized. Center position.
-Target: 105.0 deg | Speed: 0.0 km/h | Lockout Delay: 500 ms
+```bash
+cd web
+python -m http.server 8080
 ```
 
-## Estrutura do projeto
+Depois acesse `http://localhost:8080` no navegador. O cockpit inicia automaticamente no modo **Simulador** (ou permite conectar via **WebSerial** / **WebSocket** a um ESP32).
+
+---
+
+## Estrutura do Projeto
 
 ```text
-.
-├── platformio.ini   # Placa, framework, LittleFS (web/) e dependencias
+FirmezaTotal/
+├── platformio.ini                       # Config PlatformIO (esp32dev, LittleFS data_dir=web, lib_deps)
+├── README.md                            # Documentação principal do projeto
+├── FirmezaTotal - Projeto de Hardware.pptx  # Apresentação de hardware do projeto
 ├── include/
-│   ├── app_bridge.h # Ponte FreeRTOS Core 0 <-> Core 1 e persistencia NVS
-│   └── web_server.h # Servidor HTTP REST, LittleFS e WebSocket (Core 0)
+│   ├── README                           # Documentação dos headers e arquitetura da ponte
+│   ├── app_bridge.h                     # Contratos FreeRTOS Core 0 <-> Core 1, NVS e TelemetrySnapshot
+│   └── web_server.h                     # Interface de inicialização do servidor HTTP/WS e reload Wi-Fi
 ├── src/
-│   ├── main.cpp     # Tasks de sensores, servo e motores (Core 1)
-│   ├── app_bridge.cpp
-│   └── web_server.cpp
-├── web/             # Cockpit web offline-ready gravado em LittleFS
-├── lib/             # Bibliotecas privadas do projeto
-└── test/            # Espaco reservado para testes PlatformIO
+│   ├── main.cpp                         # Firmware principal (ToF, PCA9685, Motor Shield, tasks Core 1)
+│   ├── app_bridge.cpp                   # Implementação da ponte thread-safe, filas e Preferences (NVS)
+│   └── web_server.cpp                   # AsyncWebServer, LittleFS, REST /api/v1/*, /ws e tarefa Core 0
+├── web/                                 # Aplicação web offline gravada no LittleFS
+│   ├── index.html                       # Estrutura do cockpit, painéis e modais
+│   ├── favicon.svg                      # Ícone da aplicação
+│   ├── css/
+│   │   └── styles.css                   # Tema escuro responsivo, grid do cockpit e componentes UI
+│   └── js/
+│       ├── app.js                       # Controlador principal, joystick 2D, teclado, eventos e modais
+│       ├── api.js                       # Cliente HTTP REST (/api/v1/*) e fallback localStorage
+│       ├── protocol.js                  # Constantes de hardware e builders/parsers JSON <-> Serial
+│       ├── simulator.js                 # Simulador Digital Twin 15 Hz fiel ao firmware
+│       ├── store.js                     # Store reativo de telemetria, histórico (120 pts) e logs (150)
+│       ├── transport.js                 # Abstração Simulador / WebSocket / WebSerial com throttle/deadman
+│       └── widgets.js                   # Renderizadores DOM e Canvas 2D (ToF 4x4, gauge duplo, gráfico)
+├── lib/
+│   └── README                           # Guia de bibliotecas privadas e inventário de dependências
+└── test/
+    └── README                           # Guia de testes unitários e de bancada (PlatformIO Test Runner)
 ```
 
-## Ajustes e extensoes
+---
 
-Os principais parametros estao no inicio de `src/main.cpp`, incluindo:
+## Parâmetros e Flags de Compilação (`src/main.cpp`)
 
-- GPIOs I2C e frequencia do barramento.
-- Frequencia do servo e limites de pulso.
-- Canal do PCA9685.
-- Resolucao e frequencia de medicao do VL53L5X.
-- Distancia maxima de deteccao e angulos associados as colunas.
+| Macro | Valor Padrão | Descrição |
+| :--- | :--- | :--- |
+| `I2C_SDA_PIN` / `I2C_SCL_PIN` | `21` / `22` | Pinos do barramento I2C. |
+| `I2C_CLOCK_SPEED` | `100000UL` | Frequência do barramento I2C (`100 kHz`). |
+| `VL53L5CX_ADDR` / `PCA9685_ADDR` | `0x29` / `0x40` | Endereços I2C do sensor ToF e do driver PWM. |
+| `TOF_MAX_ERRORS` / `TOF_STALE_MS` | `5` / `1500` | Limites antes de acionar `recover()` no VL53L5CX. |
+| `TOF_MIN_DIST_MM` / `TOF_MAX_DIST_MM` | `0.0f` / `220.0f` | Faixa ativa de distância mapeada para o servo (`20 cm`). |
+| `TOF_MIN_ACTIVE_ZONES` | `2` | Mínimo de zonas válidas para aceitar medição ToF. |
+| `ENABLE_SERVO` | `1` | Ativa (`1`) ou desativa (`0`) o PCA9685 e `vServoTask`. |
+| `ENABLE_MOTORS` | `1` | Ativa (`1`) ou desativa (`0`) o Motor Shield e `vMotorControlTask`. |
+| `ENABLE_SPEED_CALC` | `0` | Ativa (`1`) cálculo de velocidade e lockout dinâmico `20..500 ms`. |
+| `SPEED_CALC_SOURCE` | `SPEED_CALC_SOURCE_MOTOR` (`1`) | Seleciona estimativa pelo Motor A (`1`) ou encoder no `GPIO 34` (`0`). |
+| `ENABLE_RESULTS_PRINT` | `0` | Habilita prints periódicos da matriz 4x4 e ângulos no Serial (`300 ms`). |
+| `SERVO_MIN_ANGLE_DEG` / `SERVO_MAX_ANGLE_DEG` | `10.0f` / `170.0f` | Curso útil mapeado (`160°`, ~`8°/cm`). |
+| `SERVO_MIN_US` / `SERVO_MAX_US` | `600` / `2400` | Limites de pulso PWM a `50 Hz` (`SERVO_FREQ`). |
+| `SERVO_SMOOTH_ALPHA` | `0.85f` | Fator do filtro EMA aplicado ao ângulo do servo. |
+| `MOTOR_DEFAULT_SPEED` | `100` | Velocidade padrão inicial da tração (`0..255`). |
+| `MOTOR_A_KICK_SPEED` / `MOTOR_A_KICK_MS` | `180` / `80` | Pulso de partida do Motor A ao sair do repouso. |
+| `MOTOR_STEER_MAX_HOLD_MS` | `3000` | Timeout térmico de proteção do Motor B (`0` desativa). |
+| `WDT_TIMEOUT_SECONDS` | `10` | Timeout do Task Watchdog Timer. |
 
-Para integrar a velocidade real do veiculo, atualize `currentVehicleSpeedKmH` a partir da tarefa ou driver de telemetria escolhido, garantindo que o acesso continue thread-safe.
+---
 
-## Solucao de problemas
+## Comportamento durante a Inicialização
 
-- **`VL53L5X Init Failed. Retrying...`**: verifique alimentacao, GND, SDA, SCL e o endereco I2C do sensor.
-- **`PCA9685 Init Failed. Retrying...`**: verifique alimentacao, conexao I2C e o endereco `0x40`.
-- **Servos sem movimento**: verifique a fonte externa dos servos nos bornes `V+` do PCA9685, os canais 0 e 1 e se o GND e comum ao ESP32.
-- **Falha no upload**: confirme a porta serial, mantenha o ESP32 em modo de gravacao quando necessario e instale o driver USB adequado.
-- **Nenhuma deteccao**: aproxime um objeto a menos de 1 metro e confira se o sensor esta fornecendo leituras validas.
-- **Biblioteca VL53L5X nao encontrada**: a dependencia declarada no `platformio.ini` pode nao estar disponivel no registro atual do PlatformIO; nesse caso, instale uma versao compatível da biblioteca SparkFun ou atualize a dependencia e o include conforme a API do sensor utilizada.
+No `setup()`, o firmware executa em ordem:
 
-## Licenca
+1. Inicializa `Serial` (`115200` baud), verifica `esp_reset_reason()` e inicia `Wire` em `100 kHz`.
+2. Cria `i2cMutex`, `serialMutex`, `angleQueue` e inicializa a ponte/NVS (`bridgeInit()`).
+3. Executa `i2cScan()` (esperado listar `0x29` e `0x40`).
+4. Tenta inicializar o VL53L5CX até `3` vezes (`BOOT_INIT_RETRIES`, realizando upload de firmware interno e `i2cBusRecover` em caso de falha). Se falhar, delega novas tentativas à `vSensorTask`.
+5. Se `ENABLE_SERVO == 1`, tenta inicializar o PCA9685 até `3` vezes; se falhar, delega reconexão periódica à `vServoTask`.
+6. Se `ENABLE_MOTORS == 1`, inicializa os pinos e canais LEDC do Motor Shield, aplica `default_speed` salvo na NVS e imprime o menu de comandos seriais.
+7. Configura o TWDT (`10 s`), cria as tasks no **Core 1** (`vServoTask`, `vMotorControlTask`, `vSensorTask` e opcionalmente `vSpeedCalculationTask`) e chama `webServerInit()` (que monta LittleFS, sobe SoftAP/STA, mDNS `firmeza.local`, REST/WS e cria `vWebTelemetryTask` no **Core 0**).
 
-Nenhuma licenca foi definida para este projeto ate o momento.
+---
+
+## Solução de Problemas
+
+- **Página exibindo *"Interface Web nao encontrada no LittleFS"* (`404`)**: o firmware subiu, mas os arquivos de `web/` não foram gravados na flash. Execute `pio run --target uploadfs`.
+- **`AVISO: ESP32 reiniciou por BROWNOUT`**: queda de tensão na alimentação durante pico de corrente dos servos ou motores. Use fonte externa dedicada (`5–6 V`) para `V+` do PCA9685 e garanta `GND` comum com o ESP32.
+- **`ToF: sem ACK em 0x29` ou falha em `sensor.begin()`**: confira `SDA = GPIO 21`, `SCL = GPIO 22`, alimentação `3V3` estável do módulo VL53L5CX e qualidade dos jumpers.
+- **`PCA9685 reset detectado (queda de tensao); reinicializando.`**: o prescaler do PCA9685 voltou ao padrão por brownout no driver PWM; verifique capacitância/corrente da fonte dos servos.
+- **Servos não se movem**: verifique se `ENABLE_SERVO` está em `1`, se os servos estão nos canais `0` e `1` do PCA9685, se há `5–6 V` em `V+` e se o cockpit não está travado em modo **Manual** em um ângulo fixo.
+- **Direção (Motor B) para após 3 segundos**: comportamento esperado da proteção térmica (`MOTOR_STEER_MAX_HOLD_MS = 3000`). Solte o comando (`B = 0`) ou inverta a direção para rearmar.
+- **WebSerial não aparece ou falha no navegador**: a Web Serial API exige navegador baseado em Chromium (Chrome/Edge) e contexto seguro (`http://localhost` ou `https://`), além do monitor serial do PlatformIO estar fechado para liberar a porta COM.
+- **Biblioteca VL53L5X/dependências não encontradas**: confirme conexão à internet na primeira compilação do PlatformIO para baixar os pacotes listados em `platformio.ini`.
+
+---
+
+## Licença
+
+Nenhuma licença foi definida para este projeto até o momento.

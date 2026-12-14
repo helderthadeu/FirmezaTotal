@@ -1,11 +1,91 @@
+# Diretório `test/` — Suíte de Testes (PlatformIO Test Runner)
 
-This directory is intended for PlatformIO Test Runner and project tests.
+Este diretório é destinado aos testes automatizados do projeto **FirmezaTotal** executados pelo *PlatformIO Test Runner* (`pio test`, baseado por padrão no framework **Unity**).
 
-Unit Testing is a software testing method by which individual units of
-source code, sets of one or more MCU program modules together with associated
-control data, usage procedures, and operating procedures, are tested to
-determine whether they are fit for use. Unit testing finds problems early
-in the development cycle.
+---
 
-More information about PlatformIO Unit Testing:
-- https://docs.platformio.org/en/latest/advanced/unit-testing/index.html
+## Estado Atual
+
+O diretório encontra-se reservado e **ainda não possui suítes automatizadas implementadas**. A validação atual do projeto é realizada por compilação via `pio run`, testes de bancada via monitor serial (`t` / `tr` / `p`) e validação interativa no cockpit web (`web/` + modo Simulador).
+
+---
+
+## Estrutura Recomendada para Novas Suítes
+
+Cada suíte de teste deve residir em sua própria subpasta `test/test_<modulo>/`, com um ponto de entrada (`test_main.cpp`):
+
+```text
+test/
+├── README
+├── test_tof_math/
+│   └── test_main.cpp         # Lógica pura: robustMinDistance, mapeamento mm -> deg, EMA
+├── test_bridge_config/
+│   └── test_main.cpp         # Sanitização de SystemConfig, fila MotorCmd e E-Stop
+└── test_hardware_hil/
+    └── test_main.cpp         # Testes embarcados no ESP32 (I2C 0x29/0x40, LittleFS, REST)
+```
+
+---
+
+## Cenários Prioritários Mapeados ao Código
+
+### 1. Testes Unitários de Lógica Pura (Desktop / `native` ou `esp32dev`)
+
+Podem ser validados sem sensores físicos quando extraídos para funções/headers em `include/` ou `lib/`:
+
+- **`MatrixToFSensor::robustMinDistance()` (`src/main.cpp`)**:
+  - Rejeitar quadros com menos de `TOF_MIN_ACTIVE_ZONES` (`2`) zonas válidas, retornando `TOF_MAX_DIST_MM` (`220.0f`).
+  - Aceitar apenas `target_status` em `{5, 6, 9, 10}` com `nb_target_detected > 0`.
+  - Ordenar as distâncias e calcular a média dos índices `1..min(count, 4) - 1`, descartando o outlier mais próximo (`vals[0]`).
+- **Mapeamento e Suavização do Servo (`src/main.cpp`)**:
+  - Conversão linear de `0..220 mm` para `10.0°..170.0°` (~`8°/cm`), respeitando `bridgeIsServoInverted()`.
+  - Filtro EMA com `SERVO_SMOOTH_ALPHA = 0.85f`.
+  - Espelhamento do Servo 2 via `computeServo2Angle(deg1, mirror)` (`180.0f - deg1` quando `true`).
+  - Conversão ângulo (`0..180°`) -> largura de pulso (`600..2400 µs`) -> ticks de 12 bits (`0..4095` a `50 Hz`).
+  - Lockout dinâmico: `clamp(500 - (int)(4.5f * speedKmh), 20, 500)`.
+- **Modelo Longitudinal do Motor A (`SPEED_CALC_SOURCE_MOTOR`, `src/main.cpp`)**:
+  - Zona morta abaixo de `MOTOR_SPEED_DEADZONE_PWM` (`45`), saturação em `MOTOR_SPEED_MAX_KMH` (`12.5 km/h` em PWM `255`) e transição entre constantes de tempo (`0.45 s` aceleração, `0.30 s` desaceleração, `0.15 s` frenagem reversa).
+- **Ponte e Sanitização (`src/app_bridge.cpp`)**:
+  - Clamping de `motor_default_speed` (`0..255`) e `servo_manual_angle_deg` (`0..180°`, tratando `NaN`), fallback de `ap_ssid` vazio para `"FirmezaTotal-AP"` e prioridade de `bridgeTriggerEstop()` (`xQueueSendToFront` + `g_estopRequested`).
+
+### 2. Testes de Integração e Bancada no ESP32 (`pio test -e esp32dev`)
+
+Executados diretamente na placa conectada via USB:
+
+- **Barramento I2C (`100 kHz`, `GPIO 21/22`)**: confirmação de ACK em `0x29` (`VL53L5CX`) e `0x40` (`PCA9685`) e execução segura de `i2cBusRecover()`.
+- **Proteções de Motores**:
+  - Pulso de partida (*kick-start*) de `180 PWM` por `80 ms` no Motor A com interrupção imediata se `g_estopRequested` for ativado.
+  - Corte térmico do Motor B após `3000 ms` contínuos (`MOTOR_STEER_MAX_HOLD_MS`) e bloqueio de reenergização no mesmo sentido até zerar/inverter.
+  - Dead-Man Switch do WebSocket (`500 ms` sem `drive`/`ping` ou desconexão de clientes).
+- **Servidor Web e LittleFS**: montagem de `LittleFS`, presença de `/index.html` e respostas válidas de `GET /api/v1/status`, `GET/POST /api/v1/config` e `POST /api/v1/estop`.
+
+---
+
+## Como Executar os Testes
+
+### Na placa ESP32 (`esp32dev`)
+
+```bash
+# Executa todas as suítes no ESP32 conectado
+pio test -e esp32dev
+
+# Executa uma suíte específica informando a porta serial
+pio test -e esp32dev -f test_hardware_hil --upload-port COM3
+```
+
+### Em ambiente `native` (sem placa conectada)
+
+Para rodar testes de lógica pura C++ diretamente no PC (requer compilador GCC/Clang no `PATH`), adicione um ambiente `native` no `platformio.ini`:
+
+```ini
+[env:native]
+platform = native
+```
+
+E execute:
+
+```bash
+pio test -e native -f test_tof_math
+```
+
+> Mais informações na documentação oficial do PlatformIO Unit Testing: https://docs.platformio.org/en/latest/advanced/unit-testing/index.html

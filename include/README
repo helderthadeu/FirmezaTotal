@@ -1,37 +1,69 @@
+# Diretório `include/` — Headers Públicos do Firmware
 
-This directory is intended for project header files.
+Este diretório contém os arquivos de cabeçalho (`.h`) compartilhados entre os módulos em `src/`. O PlatformIO adiciona `include/` automaticamente ao caminho de busca do compilador (`-Iinclude`), permitindo que `src/main.cpp`, `src/app_bridge.cpp` e `src/web_server.cpp` incluam os contratos diretamente via `#include "app_bridge.h"` e `#include "web_server.h"`.
 
-A header file is a file containing C declarations and macro definitions
-to be shared between several project source files. You request the use of a
-header file in your project source file (C, C++, etc) located in `src` folder
-by including it, with the C preprocessing directive `#include'.
+---
 
-```src/main.c
+## Arquivos Existentes
 
-#include "header.h"
+### 1. `include/app_bridge.h` (implementado em `src/app_bridge.cpp`)
 
-int main (void)
-{
- ...
-}
-```
+Define a ponte **thread-safe** entre as tarefas de tempo real no **Core 1** (`vSensorTask`, `vServoTask`, `vMotorControlTask`, `vSpeedCalculationTask`) e a camada de rede no **Core 0** (`AsyncWebServer`, `AsyncWebSocket`, `vWebTelemetryTask`), além da persistência em memória não-volátil (**NVS** via `Preferences`).
 
-Including a header file produces the same results as copying the header file
-into each source file that needs it. Such copying would be time-consuming
-and error-prone. With a header file, the related declarations appear
-in only one place. If they need to be changed, they can be changed in one
-place, and programs that include the header file will automatically use the
-new version when next recompiled. The header file eliminates the labor of
-finding and changing all the copies as well as the risk that a failure to
-find one copy will result in inconsistencies within a program.
+#### Enumerações e Estruturas de Dados
 
-In C, the convention is to give header files names that end with `.h'.
+- **`MotorCmdSource`**: origem do comando (`SERIAL_SRC`, `WS_SRC`, `HTTP_SRC`), usada para rastrear a fonte ativa de condução (ex.: acionar o Dead-Man Switch apenas quando a fonte ativa for `WS_SRC`).
+- **`MotorCmdType`**: tipos de comando aceitos pela fila (`CMD_DRIVE`, `CMD_SET_DEFAULT_SPEED`, `CMD_ROUTINE`, `CMD_CENTER`, `CMD_ESTOP`).
+- **`RoutineName`**: rotinas de diagnóstico (`NONE`, `TEST`, `RODAS`, `ABORT`).
+- **`MotorCmd`**: mensagem enfileirada na `motorCommandQueue` (`8` slots), contendo tipo, fonte, `motor_a`, `motor_b`, `speed`, `routine` e `seq`.
+- **`SystemConfig`**: configurações persistentes do sistema:
+  - Rede: `ap_ssid[33]`, `ap_password[65]`, `sta_enabled`, `sta_ssid[33]`, `sta_password[65]`.
+  - Motores: `motor_default_speed` (`0..255`, padrão `100`).
+  - Servo: `servo_manual_mode` (`false` = `auto`), `servo_manual_angle_deg` (`0..180`, padrão `90.0f`), `servo_invert` (padrão `true`), `servo_mirror` (padrão `true`).
+- **`TelemetrySnapshot`**: retrato consistente do estado do veículo para o frame `telemetry` (15 Hz) e `GET /api/v1/status`:
+  - **ToF**: `tof_ok`, `tof_zones_mm[16]` (valor `-1` representa zona inválida / `null` no JSON), `tof_zones_status[16]`, `tof_valid_zones`, `tof_min_dist_mm`, `tof_errors`, `tof_recoveries`, `tof_last_frame_ms`.
+  - **Servos**: `servo_enabled`, `servo_ok`, `servo_manual_mode`, `servo_mirror`, `servo_raw_target_deg`, `servo_current_deg`, `servo_pulse_us`, `servo_ticks`, `servo2_current_deg`, `servo2_pulse_us`, `servo2_ticks`, `servo_lockout_ms`.
+  - **Motores**: `motors_enabled`, `motors_speed_a`, `motors_speed_b`, `motors_default_speed`, `motors_kick_active`, `motors_steer_hold_ms`, `motors_steer_max_hold_ms`, `motors_steer_cutoff`, `motors_routine`.
+  - **Veículo e Sistema**: `vehicle_speed_calc_enabled`, `vehicle_speed_kmh`, `vehicle_pulses_total`, `system_latency_ms`.
+- **`WebEvent`**: evento assíncrono (`ts`, `level[8]`, `source[12]`, `message[144]`) enviado pela fila `webEventQueue` (`12` slots; se cheia, descarta o evento mais antigo para preservar os mais recentes).
 
-Read more about using header files in official GCC documentation:
+#### Primitivos, Estado Global e API Pública
 
-* Include Syntax
-* Include Operation
-* Once-Only Headers
-* Computed Includes
+- **E-Stop Atômico**: `extern std::atomic<bool> g_estopRequested;` — sinalizador de prioridade máxima inspecionado por `vMotorControlTask` e pelos loops de espera/kick-start antes de qualquer outra ação.
+- **Inicialização e NVS (`Preferences`, namespace `"firmeza"`)**:
+  - `bridgeInit()`: cria `motorCommandQueue` (8) e `webEventQueue` (12), carrega chaves NVS (`ap_ssid`, `ap_pass`, `sta_en`, `sta_ssid`, `sta_pass`, `def_spd`, `srv_man`, `srv_ang`, `srv_inv`, `srv_mir`), sanitiza valores e inicializa o snapshot padrão.
+  - `bridgeGetConfig()` / `bridgeUpdateConfig(...)`: leitura e atualização thread-safe via `configMux`, com flag opcional `persistNvs` e detecção automática de alteração Wi-Fi (`outWifiChanged`).
+- **Telemetria (`telemetryMux`)**:
+  - `bridgeGetTelemetry()` retorna cópia por valor de `TelemetrySnapshot`.
+  - `bridgeUpdateTofTelemetry(...)`, `bridgeUpdateServoTelemetry(...)`, `bridgeUpdateMotorTelemetry(...)`, `bridgeUpdateVehicleTelemetry(...)` e `bridgeSetClientLatencyMs(...)` atualizam cada bloco no Core 1 sem bloquear o Core 0.
+- **Comandos de Motor e Dead-Man Switch**:
+  - `bridgeTriggerEstop(src)`: marca `g_estopRequested = true`, atualiza heartbeat se `WS_SRC` e envia `CMD_ESTOP` com `xQueueSendToFront` (descartando um item se a fila estiver cheia).
+  - `bridgeSendMotorCmd(cmd)` / `bridgeReceiveMotorCmd(outCmd, ticksToWait)` / `bridgeClearMotorCmdQueue()`: envio não-bloqueante (com substituição de item antigo para `CMD_DRIVE` se a fila estiver cheia) e consumo no Core 1.
+  - `bridgeRecordWsHeartbeat()`, `bridgeGetLastWsHeartbeatMs()`, `bridgeNotifyWsClientCount(count)`, `bridgeGetWsClientCount()`: suporte ao timeout de `500 ms` do Dead-Man Switch.
+- **Arbitragem do Servo (atômicos + `configMux`/`telemetryMux`)**:
+  - `bridgeSetServoMode(manualMode, angleDeg)`, `bridgeSetServoInvert(invert)`, `bridgeSetServoMirror(mirror)` e seus respectivos getters (`bridgeIsServoManual()`, `bridgeGetServoManualAngle()`, `bridgeIsServoInverted()`, `bridgeIsServoMirror()`).
+- **Eventos e Utilitários**:
+  - `bridgeEmitEvent(level, source, fmt, ...)` / `bridgePopEvent(outEvt)`.
+  - `bridgeRoutineToStr(r)` e `bridgeResetReasonToStr(reason)`.
 
-https://gcc.gnu.org/onlinedocs/cpp/Header-Files.html
+---
+
+### 2. `include/web_server.h` (implementado em `src/web_server.cpp`)
+
+Expõe a interface de inicialização e controle do servidor web embarcado no **Core 0**:
+
+- **`bool webServerInit()`**:
+  - Monta o sistema de arquivos `LittleFS` (emitindo evento `warn` caso não tenha sido gravado via `uploadfs`).
+  - Aplica configuração Wi-Fi SoftAP (`192.168.4.1/24`) e STA opcional (`WIFI_AP_STA`), iniciando mDNS em `firmeza.local`.
+  - Registra os endpoints REST (`/api/v1/status`, `/api/v1/config`, `/api/v1/estop`), o handler WebSocket (`/ws`) e os arquivos estáticos de `web/`.
+  - Cria a tarefa `vWebTelemetryTask` (`6144 B`, prioridade `1`, fixada no **Core 0**).
+- **`void webServerRequestWifiReload()`**:
+  - Agenda o recarregamento da configuração Wi-Fi na `vWebTelemetryTask` com debounce de `450 ms`, evitando quedas imediatas antes de devolver a resposta HTTP `POST /api/v1/config`.
+
+---
+
+## Diretrizes para Novos Headers
+
+1. Utilize `#pragma once` no topo de todo novo arquivo `.h`.
+2. **Isolamento de núcleos (I2C vs Rede)**: nunca exponha chamadas diretas a `Wire`, `SparkFun_VL53L5CX` ou `Adafruit_PWMServoDriver` para o Core 0. Toda comunicação entre núcleos deve passar por structs planas copiáveis por valor sob spinlocks curtos (`portMUX_TYPE`), variáveis `std::atomic` ou filas FreeRTOS.
+3. Mantenha o contrato JSON entre firmware e interface web sincronizado com [web-firmware-interfaces.md](file:///c:/Projetos/FirmezaTotal/.agents/rules/web-firmware-interfaces.md).
